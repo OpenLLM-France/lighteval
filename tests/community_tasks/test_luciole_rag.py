@@ -172,6 +172,16 @@ def test_answer_em_matches_whole_words_only(response, gold, expected):
         ("Other financial income decreased by €23 million.", "-23", "en", 1.0),
         ("Net cash used was $415,772 thousand.", "(415,772)", "en", 1.0),
         ("The amount was 5 million.", "5 billion", "en", 0.0),
+        # A space groups thousands only after a 1-3 digit head.
+        ("In 2019 245 stores opened.", "245", "en", 1.0),
+        ("In 2019 245 stores opened.", "2019245", "en", 0.0),
+        ("En 2019, 1 234 567 € ont été versés.", "1234567", "fr", 1.0),
+        # Both ends of a range are numbers, but a hyphen after a letter is still a sign.
+        ("Revenue for fiscal 2018-2019 rose.", "2019", "en", 1.0),
+        ("Revenue for fiscal 2018-2019 rose.", "2018", "en", 1.0),
+        ("It takes 5-10 years.", "10", "en", 1.0),
+        ("It takes 5–10 years.", "10", "en", 1.0),
+        ("Model x-5 was sold.", "5", "en", 0.0),
     ],
 )
 def test_answer_em_numeric_values(response, gold, language, expected):

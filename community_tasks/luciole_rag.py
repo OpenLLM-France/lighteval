@@ -380,16 +380,20 @@ _SCALE_WORDS = {
 }
 _SCALE_WORD_PATTERN = r"thousands?|millions?|billions?|milliards?|milliers?|mille|bn|mn|m|k"
 # Consume the entire numeric token before interpreting separators, so a
-# decimal's fractional part cannot be credited as a separate integer.
+# decimal's fractional part cannot be credited as a separate integer. A space
+# groups thousands only after a 1-3 digit head ("1 234 567"), so two numbers in
+# a row ("in 2019 245 stores") stay two numbers.
 _NUMBER_PATTERN = (
     rf"(?P<open>\()?\s*(?P<sign>[+−-])?\s*[$€£]?\s*"
     rf"(?P<currency_sign>[+−-])?\s*"
-    rf"(?P<number>\d+(?:[.,]\d+|[ \u00a0\u202f]\d{{3}}(?!\d))*)"
+    rf"(?P<number>\d{{1,3}}(?:[ \u00a0\u202f]\d{{3}}(?!\d))+(?:[.,]\d+)?|\d+(?:[.,]\d+)*)"
     rf"(?:\s*(?P<scale>{_SCALE_WORD_PATTERN})\b)?"
     rf"\s*(?P<close>\))?\s*%?\s*[$€£]?"
 )
+# A number does not start inside a word or right after a sign, except after
+# the hyphen of a range ("2018-2019", "5-10"), where a digit precedes it.
 _NUMBER_RE = re.compile(
-    rf"(?<![\w.,+−-]){_NUMBER_PATTERN}(?!\w|[.,]\d)",
+    rf"(?<![\w.,+−])(?<!\D-){_NUMBER_PATTERN}(?!\w|[.,]\d)",
     re.IGNORECASE,
 )
 _NUMERIC_GOLD_RE = re.compile(_NUMBER_PATTERN, re.IGNORECASE)
