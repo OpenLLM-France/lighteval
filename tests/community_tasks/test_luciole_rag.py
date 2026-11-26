@@ -375,3 +375,23 @@ def test_generic_variants_have_no_refusal_format_metrics():
     computed = generic_rag_metric.sample_level_fn.compute(response, doc)
     assert set(computed) == set(as_list(generic_rag_metric.metric_name))
 
+
+def test_backfill_pool_falls_back_to_data_dir(monkeypatch):
+    # A local copy laid out in folders has no configs: lighteval then loads it
+    # with data_dir, and the backfill pool must read it the same way.
+    calls = []
+
+    def fake_load_dataset(path, name=None, *, data_dir=None, revision=None, split=None):
+        calls.append((name, data_dir))
+        if name is not None:
+            raise ValueError(f"no config {name}")
+        return {"id": [], "titles": [], "retrieved_documents": [], "supporting_index": []}
+
+    monkeypatch.setattr(luciole_rag, "load_dataset", fake_load_dataset)
+    monkeypatch.setattr(luciole_rag, "HF_REPO", "/local/copy")
+    luciole_rag._backfill_pool.cache_clear()
+    try:
+        assert isinstance(luciole_rag._backfill_pool("tatqa"), luciole_rag.BackfillPool)
+    finally:
+        luciole_rag._backfill_pool.cache_clear()
+    assert calls == [("tatqa", None), (None, "tatqa")]

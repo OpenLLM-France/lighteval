@@ -1500,7 +1500,13 @@ def _backfill_pool(subset: str) -> BackfillPool:
     lighteval just filled).
     """
     repo, config, revision = _dataset_source(subset)
-    rows = load_dataset(repo, config, revision=revision, split=DATASET_EVAL_SPLITS.get(subset, "test"))
+    split = DATASET_EVAL_SPLITS.get(subset, "test")
+    try:
+        rows = load_dataset(repo, config, revision=revision, split=split)
+    except ValueError:
+        # Same fallback as lighteval's loader, for a copy laid out in folders
+        # rather than configs (LUCIOLE_RAG_HF_REPO pointing at a local copy).
+        rows = load_dataset(repo, data_dir=config, revision=revision, split=split)
     return BackfillPool(rows)
 
 
