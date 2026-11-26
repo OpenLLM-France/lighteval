@@ -132,6 +132,50 @@ the same protocol/settings.
 Generation budget, drop ratio, judge model/backend and reasoning stripping
 must also be held fixed when comparing runs.
 
+Settings
+--------
+Read from the environment when the module is imported, except the row count:
+
+- ``LUCIOLE_RAG_DROP_RATIO`` (default 0.5): fraction of the answerable rows
+  turned into synthetic unanswerables. It is not the share of unanswerables:
+  the md5 partition only approximates it, and native unanswerables come on
+  top (see the table below).
+- ``LUCIOLE_RAG_GENERATION_SIZE`` (default 2048): max new tokens per response.
+  With lighteval's two-phase thinking generation it bounds the answer only,
+  the reasoning trace having its own ``thinking_budget``.
+- ``LUCIOLE_RAG_SHUFFLE_CHUNKS`` (default 1): deterministic per-row shuffle
+  of the chunk order.
+- ``LUCIOLE_RAG_STRIP_REASONING`` (default 1): strip ``<think>`` traces
+  before scoring.
+- ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset but
+  ``openrag_bench`` from this repo, unpinned.
+- ``LUCIOLE_RAG_USE_JUDGE`` (default 0) and the judge variables: see Judge.
+- Row count: lighteval's ``--max-samples N``. lighteval shuffles the rows
+  with seed 42 and keeps the first N, so a given N always picks the same rows.
+
+Not configurable: ``BACKFILL_CANDIDATES`` (16) and the fuzzy-EM threshold
+(0.80).
+
+Size of the evaluation split of each subset, and share of unanswerable rows
+(native + synthetic) at the default drop ratio, over the whole split and over
+the rows ``--max-samples 1000`` keeps::
+
+    subset                rows   unanswerable, all rows    first 1000 rows
+    hotpotqa              7405   49.7% (0 + 3680)          49.8% (0 + 498)
+    hotpot_native_french   529   49.0% (0 + 259)           all rows
+    tatqa                 1663   48.9% (0 + 814)           48.1% (0 + 481)
+    newsquadfr             415   49.2% (0 + 204)           all rows
+    openrag_bench          497   60.4% (83 + 217)          all rows
+
+Baselines move with that share: a model that always refuses gets a
+``refusal_format_precision`` equal to it, and an F1 of
+``refusal_format_compliance`` and ``refusal_format_precision`` of about 0.75
+on ``openrag_bench`` against 0.65-0.66 on the other subsets.
+
+The Luciole post-training evaluations on Jean Zay (Luciole-Training
+``auto_eval.py``, ``rag2`` task file) run with ``--max-samples 1000`` and set
+none of these variables: defaults throughout, judge off.
+
 Judge
 -----
 LLM-as-judge factual and refusal evaluation, opt-in via
