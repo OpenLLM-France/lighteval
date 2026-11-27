@@ -173,6 +173,11 @@ def test_refusal_judge_counts_empty_outputs_and_reports_coverage():
     assert [r["refusal_judge_coverage"] for r in results] == [1.0, 1.0, 0.0, None]
 
 
+def test_factual_judge_thresholds_are_named_by_their_bound():
+    names = luciole_rag.luciole_rag_factual_judge.metric_name
+    assert "factual_judge_accuracy_ge_4" in names and not any("gt_" in n for n in names)
+
+
 def test_factual_parser_drops_a_verdict_with_neither_score_nor_flag():
     assert luciole_rag.parse_factual_judge_response('{"justification": "?"}') is None
 

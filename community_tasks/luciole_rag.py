@@ -130,6 +130,8 @@ Version 2 changes, compared with version 1:
   refusal (the factual judge reads a missing one as no refusal), the factual
   judge grades the final answer rather than a reasoning trace, a refusal scores
   1 whatever score the judge gives, and a non-integer score drops the row;
+  ``factual_judge_accuracy_gt_4`` is renamed ``factual_judge_accuracy_ge_4``,
+  the threshold it always applied (scores 4 and 5);
 - subsets: ``hotpot_native_french`` and ``openrag_bench`` added,
   ``hotpotqa_fr``, ``piaf`` and ``squad2_fr_pragnakalp`` removed, every
   dataset pinned to a commit; ``<subset>_generic`` variants added.
@@ -1523,7 +1525,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
                 results.append(
                     {
                         "factual_judge_accuracy_ge_5": None,
-                        "factual_judge_accuracy_gt_4": None,
+                        "factual_judge_accuracy_ge_4": None,
                         "false_refusal_judge": None,
                     }
                 )
@@ -1532,7 +1534,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
             results.append(
                 {
                     "factual_judge_accuracy_ge_5": 1.0 if score >= 5 else 0.0,
-                    "factual_judge_accuracy_gt_4": 1.0 if score >= 4 else 0.0,
+                    "factual_judge_accuracy_ge_4": 1.0 if score >= 4 else 0.0,
                     "false_refusal_judge": 1.0 if parsed["refused"] else 0.0,
                 }
             )
@@ -1541,16 +1543,16 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
 
 
 luciole_rag_factual_judge = SampleLevelMetricGrouping(
-    metric_name=["factual_judge_accuracy_ge_5", "factual_judge_accuracy_gt_4", "false_refusal_judge"],
+    metric_name=["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"],
     higher_is_better={
         "factual_judge_accuracy_ge_5": True,
-        "factual_judge_accuracy_gt_4": True,
+        "factual_judge_accuracy_ge_4": True,
         "false_refusal_judge": False,
     },
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagFactualJudge(),
     corpus_level_fn=_rag_corpus_aggregators(
-        ["factual_judge_accuracy_ge_5", "factual_judge_accuracy_gt_4", "false_refusal_judge"]
+        ["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"]
     ),
     batched_compute=True,
 )
