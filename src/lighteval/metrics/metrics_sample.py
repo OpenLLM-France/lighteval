@@ -32,6 +32,7 @@ from typing import Callable, Literal, Union
 
 import nltk
 import numpy as np
+from huggingface_hub import HfApi
 from nltk.metrics.distance import edit_distance
 from nltk.tokenize import word_tokenize
 from nltk.tokenize.treebank import TreebankWordTokenizer
@@ -1015,11 +1016,18 @@ class JudgeLLM(SampleLevelComputation):
                 logger.debug("Using LiteLLM backend for llm as a judge metric")
 
             case "transformers" | "vllm":
-                # Accept local paths and cached Hub IDs without network access or
-                # loading weights here. The backend validates availability on its
-                # first call, after the evaluated model has released the GPU.
-                logger.debug("Deferring local judge model loading to the backend")
-                url = None
+                logger.debug("Checking availability of Transformers or VLLM model")
+                # HfApi().list_models() is a live Hub API call that ignores HF_HUB_OFFLINE and hangs
+                # indefinitely on offline compute nodes (e.g. Adastra), stalling the whole run at
+                # "COMPUTING METRICS". Skip this existence check when offline — the judge weights are
+                # already in the local HF cache, so the check is unnecessary there.
+                if os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes"):
+                    logger.debug("HF_HUB_OFFLINE set — skipping the Hub availability check for the judge model")
+                else:
+                    api = HfApi()
+                    models = api.list_models(model_name=judge_model_name)
+                    if not models:
+                        raise ValueError(f"{judge_model_name} not found on Hugging Face Hub")
 
             case _:
                 raise ValueError(f"{judge_backend} is not a valid backend for llm as a judge metric")

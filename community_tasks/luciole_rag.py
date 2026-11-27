@@ -235,6 +235,7 @@ import numpy as np
 from datasets import load_dataset
 
 from lighteval.metrics.metrics_sample import JudgeLLM, SampleLevelComputation
+from lighteval.metrics.utils.llm_as_judge import JudgeLM
 from lighteval.metrics.utils.metric_utils import SampleLevelMetricGrouping
 from lighteval.metrics.utils.stderr import mean_stderr
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
@@ -1401,19 +1402,59 @@ def _judge_max_tokens(judge_backend: str, default: int) -> int:
     return default
 
 
-def _judge_backend_options(judge_backend: str) -> dict | None:
-    """Luciole's evaluation settings; engine management belongs to JudgeLLM."""
-    if judge_backend == "vllm":
-        return _VLLM_JUDGE_OPTIONS
-    if judge_backend == "transformers" and _ENABLE_THINKING:
-        logger.warning(
-            "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
-            "the transformers judge keeps its chat template's default."
+class _OfflineCapableJudge(JudgeLLM):
+    """``JudgeLLM`` that builds ``JudgeLM`` directly for the local backends.
+
+    Bypass the parent's HF Hub validation for local weights. Weights load
+    lazily, after generation has released the evaluated model. The vLLM
+    judges share one engine and use the checkpoint's recommended sampling
+    with a fixed seed; size the engine with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``
+    and ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``.
+    """
+
+    def __init__(
+        self,
+        *,
+        judge_model_name: str,
+        template,
+        process_judge_response,
+        judge_backend: str,
+        short_judge_name: str,
+        url: str | None,
+        max_tokens: int,
+    ):
+        if judge_backend in _LOCAL_JUDGE_BACKENDS:
+            if judge_backend == "transformers" and _ENABLE_THINKING:
+                logger.warning(
+                    "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
+                    "the transformers judge keeps its chat template's default."
+                )
+            self.short_judge_name = short_judge_name
+            self.judge = JudgeLM(
+                model=judge_model_name,
+                templates=template,
+                process_judge_response=process_judge_response,
+                judge_backend=judge_backend,
+                url=None,
+                api_key=None,
+                max_tokens=max_tokens,
+                backend_options=_VLLM_JUDGE_OPTIONS if judge_backend == "vllm" else None,
+            )
+            return
+
+        super().__init__(
+            judge_model_name=judge_model_name,
+            template=template,
+            process_judge_response=process_judge_response,
+            judge_backend=judge_backend,
+            short_judge_name=short_judge_name,
+            url=url,
+            max_tokens=max_tokens,
+            backend_options=_JUDGE_BACKEND_OPTIONS,
         )
-    return _JUDGE_BACKEND_OPTIONS if judge_backend == "litellm" else None
 
 
-class LucioleRagFactualJudge(JudgeLLM):
+class LucioleRagFactualJudge(_OfflineCapableJudge):
     """1-5 factual-faithfulness judge, skipped on unanswerable rows."""
 
     def __init__(
@@ -1430,7 +1471,6 @@ class LucioleRagFactualJudge(JudgeLLM):
             short_judge_name="factual_judge",
             url=url,
             max_tokens=_judge_max_tokens(judge_backend, 512),
-            backend_options=_judge_backend_options(judge_backend),
         )
 
     def compute(self, responses, docs, **kwargs):
@@ -1552,7 +1592,7 @@ def parse_refusal_judge_response(text: str) -> bool | None:
     return None
 
 
-class LucioleRagRefusalJudge(JudgeLLM):
+class LucioleRagRefusalJudge(_OfflineCapableJudge):
     """Semantic refusal detection on UNANSWERABLE rows.
 
     Complements the pattern-based ``refusal_format_compliance``: it credits a
@@ -1577,7 +1617,6 @@ class LucioleRagRefusalJudge(JudgeLLM):
             short_judge_name="refusal_judge",
             url=url,
             max_tokens=_judge_max_tokens(judge_backend, 256),
-            backend_options=_judge_backend_options(judge_backend),
         )
 
     def compute(self, responses, docs, **kwargs):
