@@ -118,8 +118,19 @@ def _vllm_engine_kwargs(model: str, options: VllmBackendOptions) -> dict:
         "enforce_eager": os.environ.get("LIGHTEVAL_JUDGE_ENFORCE_EAGER", "").lower() in ("1", "true", "yes"),
         "dtype": options.dtype,
     }
-    kwargs.update(json.loads(os.environ.get("LIGHTEVAL_JUDGE_VLLM_KWARGS") or "{}"))
+    kwargs.update(_vllm_extra_kwargs())
     return kwargs
+
+
+def _vllm_extra_kwargs() -> dict:
+    raw = os.environ.get("LIGHTEVAL_JUDGE_VLLM_KWARGS") or "{}"
+    try:
+        extra = json.loads(raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"LIGHTEVAL_JUDGE_VLLM_KWARGS is not valid JSON ({e}): {raw!r}") from None
+    if not isinstance(extra, dict):
+        raise ValueError(f"LIGHTEVAL_JUDGE_VLLM_KWARGS must be a JSON object, got {raw!r}")
+    return extra
 
 
 def _shutdown_vllm_engine(engine) -> None:
@@ -314,6 +325,9 @@ class JudgeLM:
             self.backend_options = VllmBackendOptions(
                 **{k: v for k, v in self.backend_options.items() if k not in other}
             )
+        if judge_backend == "vllm":
+            # The engine only loads after generation: fail before it on a bad setting.
+            _vllm_extra_kwargs()
 
         # Validate that hf_provider is specified when using inference-providers backend
         if self.backend == "inference-providers" and self.hf_provider is None:

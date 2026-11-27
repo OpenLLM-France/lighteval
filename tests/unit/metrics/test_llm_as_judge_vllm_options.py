@@ -107,3 +107,10 @@ def test_judge_sampling_temperature(monkeypatch, recommended, temperature, expec
     options = VllmBackendOptions(temperature=temperature, top_p=None, seed=0)
     params = llm_as_judge._vllm_judge_sampling_params(_engine(recommended), 64, options)
     assert params["temperature"] == expected
+
+
+@pytest.mark.parametrize("raw", ["{quantization: fp8}", '["fp8"]'])
+def test_bad_engine_kwargs_fail_when_the_judge_is_built(monkeypatch, raw):
+    monkeypatch.setenv("LIGHTEVAL_JUDGE_VLLM_KWARGS", raw)
+    with pytest.raises(ValueError, match="LIGHTEVAL_JUDGE_VLLM_KWARGS"):
+        _judge()
