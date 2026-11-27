@@ -437,6 +437,22 @@ def test_backfill_skips_other_chunks_of_the_dropped_file(drop_all):
     assert doc.specific["chunk_titles"] == ["misc.pdf", "other.pdf"]
 
 
+def test_dropped_rows_renumber_repeated_file_names(drop_all):
+    rows = _rag_rows(
+        (
+            "q1",
+            ["report.pdf", "report.pdf [2]", "notes.pdf", "report.pdf [3]"],
+            ["Ada was born in London.", "a", "b", "c"],
+            [0],
+            "London",
+        ),
+        ("q2", ["misc.pdf", "misc.pdf [2]"], ["x", "Ada Lovelace's life was short."], [], ""),
+    )
+    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0), backfill_pool=luciole_rag.BackfillPool(rows))
+    # No numbered name without its predecessors: "misc.pdf [2]" arrives alone.
+    assert doc.specific["chunk_titles"] == ["misc.pdf", "report.pdf", "notes.pdf", "report.pdf [2]"]
+
+
 def test_title_hashes_are_not_repeat_numbers():
     assert luciole_rag._base_title("Churchill est un féroce opposant [995327580172]").endswith("[995327580172]")
     assert luciole_rag._base_title("report.pdf [12]") == "report.pdf"

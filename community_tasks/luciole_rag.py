@@ -838,6 +838,22 @@ def _base_title(title: str) -> str:
     return _TITLE_REPEAT_RE.sub("", title)
 
 
+def _renumber_titles(titles: list[str]) -> list[str]:
+    """Number repeated file names again, as the converter does: the first
+    occurrence keeps the bare name, later ones get " [2]", " [3]"... Without
+    it, a dropped "report.pdf" leaves "report.pdf [2]" alone and a backfilled
+    "other.pdf [3]" arrives without its siblings, a gap that only synthetic
+    unanswerables show.
+    """
+    seen: collections.Counter[str] = collections.Counter()
+    renumbered = []
+    for title in titles:
+        base = _base_title(title)
+        seen[base] += 1
+        renumbered.append(base if seen[base] == 1 else f"{base} [{seen[base]}]")
+    return renumbered
+
+
 def _title_kind(title: str) -> str | None:
     match = _LABEL_TITLE_RE.fullmatch(title)
     return match.group(1) if match else None
@@ -978,6 +994,8 @@ def luciole_rag_prompt(
                 present_documents.add(retrieved[i])
                 kept.append(i)
             kept.sort()
+        for i, title in zip(kept, _renumber_titles([titles[i] for i in kept])):
+            titles[i] = title
     else:
         kept = list(range(len(retrieved)))
 
