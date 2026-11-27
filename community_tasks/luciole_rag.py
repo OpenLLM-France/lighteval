@@ -121,8 +121,9 @@ Version 2 changes, compared with version 1:
   excerpt; F1 is 0 when expected sources are not cited;
   ``distractor_citation_rate`` is removed;
 - judges: an unreadable refusal flag drops the row instead of counting as no
-  refusal, the factual judge grades the final answer rather than a reasoning
-  trace, and a refusal it leaves off the scale scores 1;
+  refusal (the factual judge reads a missing one as no refusal), the factual
+  judge grades the final answer rather than a reasoning trace, a refusal scores
+  1 whatever score the judge gives, and a non-integer score drops the row;
 - subsets: ``hotpot_native_french`` and ``openrag_bench`` added,
   ``hotpotqa_fr``, ``piaf`` and ``squad2_fr_pragnakalp`` removed, every
   dataset pinned to a commit; ``<subset>_generic`` variants added.
@@ -1262,6 +1263,20 @@ def build_factual_judge_messages(question, answer, options, gold, **kwargs) -> l
     ]
 
 
+def _parse_score(value) -> int | None:
+    """A 1-5 integer score, or None: booleans and non-integral numbers are
+    malformed, not rounded.
+    """
+    if isinstance(value, str):
+        value = value.strip()
+        if not re.fullmatch(r"[1-5](?:\.0+)?", value):
+            return None
+        value = float(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
+        return None
+    return int(value) if 1 <= value <= 5 else None
+
+
 def parse_factual_judge_response(text: str) -> dict | None:
     """Return {"score": 1-5, "refused": bool} or None on parse failure."""
     if text is None:
@@ -1272,18 +1287,15 @@ def parse_factual_judge_response(text: str) -> dict | None:
         # it as no refusal, so those rows are kept. A verdict without a valid
         # score is still dropped below.
         refused = _parse_refused(parsed) if parsed.get("refused") is not None else False
-        try:
-            score = int(parsed["score"])
-        except (KeyError, TypeError, ValueError):
-            score = None
-        if score is None or not 1 <= score <= 5:
-            if not refused:
-                raise ValueError(f"score must be between 1 and 5, got {parsed.get('score')!r}")
-            # Judges sometimes score a refusal 0 or null, off the scale. The
-            # question is answerable, so a refusal is a wrong answer: score it
-            # 1 rather than drop the row and lose the false refusal.
-            score = 1
-        return {"score": score, "refused": refused}
+        if refused:
+            # The question is answerable, so a refusal is a wrong answer and
+            # scores 1, as the rubric says, whatever the judge put (judges
+            # sometimes leave it 0, null or even high).
+            return {"score": 1, "refused": True}
+        score = _parse_score(parsed.get("score"))
+        if score is None:
+            raise ValueError(f"score must be an integer between 1 and 5, got {parsed.get('score')!r}")
+        return {"score": score, "refused": False}
     except Exception as exc:
         _log_judge_parse_failure("Factual judge", text, exc)
     return None

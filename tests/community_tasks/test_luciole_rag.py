@@ -135,6 +135,21 @@ def test_factual_parser_reads_a_missing_refused_flag_as_no_refusal(verdict):
     assert luciole_rag.parse_factual_judge_response(verdict) == {"score": 5, "refused": False}
 
 
+@pytest.mark.parametrize(
+    ("verdict", "expected"),
+    [
+        ('{"score": 5, "refused": true}', {"score": 1, "refused": True}),
+        ('{"score": 4.0, "refused": false}', {"score": 4, "refused": False}),
+        ('{"score": "3", "refused": false}', {"score": 3, "refused": False}),
+        ('{"score": true, "refused": false}', None),
+        ('{"score": 4.9, "refused": false}', None),
+        ('{"score": "4/5", "refused": false}', None),
+    ],
+)
+def test_factual_parser_scores(verdict, expected):
+    assert luciole_rag.parse_factual_judge_response(verdict) == expected
+
+
 def test_factual_parser_drops_a_verdict_with_neither_score_nor_flag():
     assert luciole_rag.parse_factual_judge_response('{"justification": "?"}') is None
 
