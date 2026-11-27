@@ -488,6 +488,10 @@ def _number_value(match: re.Match, language: str) -> float | None:
         if not re.fullmatch(rf"\d{{1,3}}(?:{re.escape(grouping)}\d{{3}})+", integer):
             return None
         number = integer.replace(grouping, "") + "." + fraction
+    elif re.fullmatch(r"\d{1,3}(?:([.,])\d{3})(?:\1\d{3})+", number):
+        # A separator repeated between groups of three can only group
+        # thousands, in any language: 1.234.567 / 1,234,567.
+        number = re.sub(r"[.,]", "", number)
     elif "," in number:
         if language != "fr" and re.fullmatch(r"\d{1,3}(?:,\d{3})+", number):
             number = number.replace(",", "")

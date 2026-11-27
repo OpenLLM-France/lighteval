@@ -421,26 +421,28 @@ class JudgeLM:
         golds: list[str] | list[None],
         **kwargs,
     ):
-        judge_function = self.__lazy_load_client()
+        try:
+            judge_function = self.__lazy_load_client()
 
-        kwargss = self.dict_of_lists_to_list_of_dicts(kwargs)
-        if kwargss is None:
-            kwargss = [{} for _ in range(len(questions))]
+            kwargss = self.dict_of_lists_to_list_of_dicts(kwargs)
+            if kwargss is None:
+                kwargss = [{} for _ in range(len(questions))]
 
-        # enumerate over questions answers options and golds to make the
-        prompts = [
-            self.template(question=q, answer=a, options=o, gold=g, **k)
-            for q, a, o, g, k in zip(questions, answers, options, golds, kwargss)
-        ]
-        responses = judge_function(prompts)
-        scores = [self.process_judge_response(response) for response in responses]
-
-        # clean up the vllm pipeline and free up memory, unless the engine is shared
-        if self.pipe is not None and self.backend == "vllm" and not self.backend_options.share_engine:
-            _shutdown_vllm_engine(self.pipe)
-            self.pipe = None
-
-        return scores, prompts, responses
+            prompts = [
+                self.template(question=q, answer=a, options=o, gold=g, **k)
+                for q, a, o, g, k in zip(questions, answers, options, golds, kwargss)
+            ]
+            responses = judge_function(prompts)
+            scores = [self.process_judge_response(response) for response in responses]
+            return scores, prompts, responses
+        finally:
+            if self.pipe is not None and self.backend == "vllm":
+                if not self.backend_options.share_engine:
+                    _shutdown_vllm_engine(self.pipe)
+                # The cache owns shared engines between batches. Judges must not
+                # retain them after pipeline cleanup or eviction by another model.
+                self.pipe = None
+                self.tokenizer = None
 
     def evaluate_answer(self, question: str, answer: str, options: list[str] | None = None, gold: str | None = None):
         """Evaluates an answer using either Transformers or OpenAI API.
