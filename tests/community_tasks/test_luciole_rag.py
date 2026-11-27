@@ -155,6 +155,24 @@ def test_factual_parser_scores(verdict, expected):
     assert luciole_rag.parse_factual_judge_response(verdict) == expected
 
 
+def test_refusal_judge_counts_empty_outputs_and_reports_coverage():
+    judge = luciole_rag.LucioleRagRefusalJudge(judge_model_name="judge", judge_backend="litellm")
+    asked = []
+
+    def batch(questions, answers, **kwargs):
+        asked.extend(answers)
+        return [{"I decline.": True, "garbled": None}[a] for a in answers], [], []
+
+    judge.judge = SimpleNamespace(evaluate_answer_batch=batch)
+    docs = [SimpleNamespace(query="q", specific={"is_unanswerable": u}) for u in (True, True, True, False)]
+    texts = ["I decline.", "<think>cut by the budget", "garbled", "Paris."]
+    responses = [SimpleNamespace(final_text=[t]) for t in texts]
+    results = judge.compute(responses, docs)
+    assert asked == ["I decline.", "garbled"]
+    assert [r["refusal_judge_recall"] for r in results] == [1.0, 0.0, None, None]
+    assert [r["refusal_judge_coverage"] for r in results] == [1.0, 1.0, 0.0, None]
+
+
 def test_factual_parser_drops_a_verdict_with_neither_score_nor_flag():
     assert luciole_rag.parse_factual_judge_response('{"justification": "?"}') is None
 

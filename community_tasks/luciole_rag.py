@@ -85,7 +85,9 @@ response match a known refusal wording?", not "did the model refuse?". A model
 refusing in wording the patterns do not cover scores 0 there.
 ``refusal_judge_recall`` answers the behavioural question and needs the judge;
 on Luciole-1B the two differ by ~30 points, so a low pattern score means
-"off-pattern", not "does not refuse".
+"off-pattern", not "does not refuse". An empty output counts as no refusal in
+both. Read ``refusal_judge_recall`` with ``refusal_judge_coverage``, the share
+of unanswerable rows whose verdict could be read.
 
 Citation metrics
 ----------------
@@ -1597,10 +1599,12 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
 
     Complements the pattern-based ``refusal_format_compliance``: it credits a
     refusal however it is worded, so the gap between the two measures how many
-    valid refusals the patterns miss. Answerable rows are skipped (None), and so
-    are rows where nothing was generated -- which the pattern metric instead
-    scores 0, as a compliance failure. The two therefore run on slightly
-    different denominators when a model truncates.
+    valid refusals the patterns miss. Answerable rows are skipped (None). A row
+    where nothing was generated (empty output, or a trace cut by the budget)
+    scores 0 without calling the judge, as the pattern metric does: a model
+    that fails to answer has not refused. ``refusal_judge_coverage`` is the
+    share of unanswerable rows with a score; a row whose verdict cannot be
+    read has none, so a low coverage flags a recall computed on few rows.
     """
 
     def __init__(
@@ -1633,10 +1637,9 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
             answer = strip_reasoning(responses[i].final_text[0] if responses[i].final_text else "")
             if not answer.strip():
                 # Nothing was produced (empty generation, or a <think> trace that
-                # ran out of budget). That is neither a refusal nor an attempt to
-                # answer, so it is excluded rather than counted as a failure to
-                # refuse, which would deflate the recall with unrelated failures.
-                scored[i] = None
+                # ran out of budget): no refusal. Leaving these rows out let the
+                # recall rise as generations failed.
+                scored[i] = False
                 continue
             keep_idx.append(i)
             questions.append(doc.query)
@@ -1654,21 +1657,23 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
                 scored[idx] = refused
 
         results = []
-        for i in range(len(docs)):
+        for i, doc in enumerate(docs):
             refused = scored[i]
-            if refused is None:  # answerable row, empty answer, or judge parse failure
-                results.append({"refusal_judge_recall": None})
+            if not (doc.specific or {}).get("is_unanswerable", False):
+                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": None})
+            elif refused is None:  # unreadable verdict
+                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": 0.0})
             else:
-                results.append({"refusal_judge_recall": 1.0 if refused else 0.0})
+                results.append({"refusal_judge_recall": 1.0 if refused else 0.0, "refusal_judge_coverage": 1.0})
         return results
 
 
 luciole_rag_refusal_judge = SampleLevelMetricGrouping(
-    metric_name=["refusal_judge_recall"],
-    higher_is_better={"refusal_judge_recall": True},
+    metric_name=["refusal_judge_recall", "refusal_judge_coverage"],
+    higher_is_better={"refusal_judge_recall": True, "refusal_judge_coverage": True},
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagRefusalJudge(),
-    corpus_level_fn=_rag_corpus_aggregators(["refusal_judge_recall"]),
+    corpus_level_fn=_rag_corpus_aggregators(["refusal_judge_recall", "refusal_judge_coverage"]),
     batched_compute=True,
 )
 
