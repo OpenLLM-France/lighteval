@@ -386,6 +386,10 @@ def excerpt_is_verbatim(excerpt: str | None, chunk: str) -> bool:
     """
     if excerpt is None:
         return False
+    # Punctuation or a lone article is found in any chunk: no evidence. A
+    # single value (a table cell) still counts.
+    if not normalize_answer(_ELISION_RE.sub(" ", excerpt)):
+        return False
     pieces = [_normalize_quote(p.strip(_EDGE_QUOTES)) for p in _ELISION_RE.split(excerpt)]
     pieces = [p for p in pieces if p]
     source = _normalize_quote(chunk)

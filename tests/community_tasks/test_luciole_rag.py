@@ -177,6 +177,11 @@ def test_local_judges_get_room_to_reason(monkeypatch, backend, thinking, expecte
     assert luciole_rag._judge_max_tokens(backend, 512) == 9000
 
 
+@pytest.mark.parametrize(("excerpt", "expected"), [(".", False), ("the", False), (" … ", False), ("89", True)])
+def test_empty_excerpts_are_not_verbatim(excerpt, expected):
+    assert luciole_rag.excerpt_is_verbatim(excerpt, "In 2019 the margin was 89. The rest … followed.") is expected
+
+
 def test_curly_double_quotes_count_as_verbatim():
     assert luciole_rag.excerpt_is_verbatim('the so-called "core" business', "It is the so-called “core” business.")
 
