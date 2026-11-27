@@ -86,7 +86,8 @@ class VllmBackendOptions:
         share_engine (bool): Keep the engine after a batch and share it with every judge
             asking for the same model and engine settings, instead of loading the model
             again for each judge and each task. A judge on another model releases it
-            first. Defaults to False (the engine is dropped after each batch).
+            first. The pipeline releases shared engines after computing metrics,
+            including on failure. Defaults to False (dropped after each batch).
 
     The engine itself is sized with the ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``,
     ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL`` and ``LIGHTEVAL_JUDGE_ENFORCE_EAGER`` environment
@@ -140,6 +141,18 @@ def _shutdown_vllm_engine(engine) -> None:
         pass
 
 
+def cleanup_shared_vllm_engines() -> None:
+    """Release shared judge engines at the end of an evaluation.
+
+    The Pipeline calls this even when a metric fails. Direct JudgeLM callers
+    should call it in a finally block after their last batch. Safe to repeat;
+    subsequent batches can load a fresh engine.
+    """
+    while _SHARED_VLLM_ENGINES:
+        _, (engine, _) = _SHARED_VLLM_ENGINES.popitem()
+        _shutdown_vllm_engine(engine)
+
+
 def _load_vllm_judge(model: str, options: VllmBackendOptions) -> tuple:
     """Return ``(engine, tokenizer)``, reusing a shared engine when ``share_engine`` allows it."""
     from vllm import LLM
@@ -149,8 +162,7 @@ def _load_vllm_judge(model: str, options: VllmBackendOptions) -> tuple:
     if options.share_engine and key in _SHARED_VLLM_ENGINES:
         return _SHARED_VLLM_ENGINES[key]
     # Only one shared engine at a time: a judge on another model takes the GPU.
-    for other in list(_SHARED_VLLM_ENGINES):
-        _shutdown_vllm_engine(_SHARED_VLLM_ENGINES.pop(other)[0])
+    cleanup_shared_vllm_engines()
 
     tokenizer = vllm_get_tokenizer(model, tokenizer_mode="auto")
     loaded = (LLM(**kwargs), tokenizer)

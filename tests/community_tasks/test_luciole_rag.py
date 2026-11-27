@@ -243,6 +243,11 @@ def test_false_refusal_and_refusal_recall_keep_false_as_zero():
         ("Revenue rose from 80 million to 85 million.", "5", 0.0),
         ("No, they were not.", "no", 1.0),
         ("Net sales were <quote>157,133</quote>.", "157,133", 1.0),
+        # Words in angle brackets are not markup for a text gold.
+        ("The answer is <Paris>.", "Paris", 1.0),
+        ("We know a<b and c>d.", "b and c", 1.0),
+        # A tag's own attribute number is not an answer.
+        ('Revenue <ref id="1">rose</ref>.', "1", 0.0),
         ('Paid when amounts fall due<ref id="1">quote</ref>.', "when amounts fall due", 1.0),
         ("Accrued revenue was $5,824,000.", "5,824", 0.0),
         ("The grant was 5 million dollars.", "5,000,000", 1.0),

@@ -34,6 +34,7 @@ from tqdm import tqdm
 
 from lighteval.logging.evaluation_tracker import EvaluationTracker
 from lighteval.metrics import apply_metric
+from lighteval.metrics.utils.llm_as_judge import cleanup_shared_vllm_engines
 from lighteval.models.abstract_model import LightevalModel, ModelConfig
 from lighteval.models.model_loader import TransformersModel, load_model
 from lighteval.models.model_output import (
@@ -285,7 +286,10 @@ class Pipeline:
 
         if self.is_main_process():
             self._post_process_outputs(outputs)
-            self._compute_metrics(outputs)
+            try:
+                self._compute_metrics(outputs)
+            finally:
+                cleanup_shared_vllm_engines()
 
             self.evaluation_tracker.general_config_logger.log_end_time()
             self.evaluation_tracker.metrics_logger.aggregate(

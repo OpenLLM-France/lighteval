@@ -231,7 +231,6 @@ import numpy as np
 from datasets import load_dataset
 
 from lighteval.metrics.metrics_sample import JudgeLLM, SampleLevelComputation
-from lighteval.metrics.utils.llm_as_judge import JudgeLM
 from lighteval.metrics.utils.metric_utils import SampleLevelMetricGrouping
 from lighteval.metrics.utils.stderr import mean_stderr
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
@@ -428,6 +427,19 @@ def _strip_markup(text: str) -> str:
     return _MARKUP_TAG_RE.sub(" ", text)
 
 
+# An opening "tag" with no attribute value may be words in angle brackets
+# ("<Paris>", "a<b and c>d") rather than markup.
+_VALUELESS_TAG_RE = re.compile(r"<([A-Za-z][^<>=/]*)>")
+
+
+def _unwrap_markup(text: str) -> str:
+    """Like ``_strip_markup``, but an opening tag without attribute values
+    keeps its words. Real unclosed markup (``<source>``, ``<br>``) adds a
+    stray word, so only text golds use it, as a second chance.
+    """
+    return _strip_markup(_VALUELESS_TAG_RE.sub(r" \1 ", text))
+
+
 _SCALE_WORDS = {
     "k": 1e3,
     "thousand": 1e3,
@@ -524,6 +536,7 @@ def compute_answer_em(response: str, gold_answer: str, *, language: str = "en") 
     # Collapse whitespace runs: _NUMBER_PATTERN chains several optional \s*,
     # which backtrack polynomially on long runs, such as the spaces left by
     # stripping a degenerate "<br> <br> <br> ..." loop.
+    raw_response = response
     response = " ".join(_strip_markup(response).split())
     gold_value = _numeric_gold_value(gold_answer, language)
     if gold_value is not None:
@@ -535,11 +548,13 @@ def compute_answer_em(response: str, gold_answer: str, *, language: str = "en") 
             if any(_values_close(abs(v), abs(gold_value)) for v in (value, value / scale)):
                 return 1.0
         return 0.0
-    norm_pred = normalize_answer(response)
     norm_gold = normalize_answer(gold_answer)
     if not norm_gold:
         return 0.0
-    return 1.0 if re.search(rf"(?<!\w){re.escape(norm_gold)}(?!\w)", norm_pred) else 0.0
+    gold_re = re.compile(rf"(?<!\w){re.escape(norm_gold)}(?!\w)")
+    if gold_re.search(normalize_answer(response)):
+        return 1.0
+    return 1.0 if gold_re.search(normalize_answer(_unwrap_markup(raw_response))) else 0.0
 
 
 _FUZZY_EM_THRESHOLD = 0.80
@@ -556,6 +571,7 @@ def compute_answer_em_fuzzy(
     if not gold_answer:
         return 0.0
     pred_tokens = set(normalize_answer(_strip_markup(response)).split())
+    pred_tokens |= set(normalize_answer(_unwrap_markup(response)).split())
     gold_tokens = set(normalize_answer(gold_answer).split())
     if not gold_tokens:
         return 0.0
@@ -1356,59 +1372,19 @@ def _judge_max_tokens(judge_backend: str, default: int) -> int:
     return default
 
 
-class _OfflineCapableJudge(JudgeLLM):
-    """``JudgeLLM`` that builds ``JudgeLM`` directly for the local backends.
-
-    Bypass the parent's HF Hub validation for local weights. Weights load
-    lazily, after generation has released the evaluated model. The vLLM
-    judges share one engine and use the checkpoint's recommended sampling
-    with a fixed seed; size the engine with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``
-    and ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``.
-    """
-
-    def __init__(
-        self,
-        *,
-        judge_model_name: str,
-        template,
-        process_judge_response,
-        judge_backend: str,
-        short_judge_name: str,
-        url: str | None,
-        max_tokens: int,
-    ):
-        if judge_backend in _LOCAL_JUDGE_BACKENDS:
-            if judge_backend == "transformers" and _ENABLE_THINKING:
-                logger.warning(
-                    "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
-                    "the transformers judge keeps its chat template's default."
-                )
-            self.short_judge_name = short_judge_name
-            self.judge = JudgeLM(
-                model=judge_model_name,
-                templates=template,
-                process_judge_response=process_judge_response,
-                judge_backend=judge_backend,
-                url=None,
-                api_key=None,
-                max_tokens=max_tokens,
-                backend_options=_VLLM_JUDGE_OPTIONS if judge_backend == "vllm" else None,
-            )
-            return
-
-        super().__init__(
-            judge_model_name=judge_model_name,
-            template=template,
-            process_judge_response=process_judge_response,
-            judge_backend=judge_backend,
-            short_judge_name=short_judge_name,
-            url=url,
-            max_tokens=max_tokens,
-            backend_options=_JUDGE_BACKEND_OPTIONS,
+def _judge_backend_options(judge_backend: str) -> dict | None:
+    """Luciole's evaluation settings; engine management belongs to JudgeLLM."""
+    if judge_backend == "vllm":
+        return _VLLM_JUDGE_OPTIONS
+    if judge_backend == "transformers" and _ENABLE_THINKING:
+        logger.warning(
+            "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
+            "the transformers judge keeps its chat template's default."
         )
+    return _JUDGE_BACKEND_OPTIONS if judge_backend == "litellm" else None
 
 
-class LucioleRagFactualJudge(_OfflineCapableJudge):
+class LucioleRagFactualJudge(JudgeLLM):
     """1-5 factual-faithfulness judge, skipped on unanswerable rows."""
 
     def __init__(
@@ -1425,6 +1401,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
             short_judge_name="factual_judge",
             url=url,
             max_tokens=_judge_max_tokens(judge_backend, 512),
+            backend_options=_judge_backend_options(judge_backend),
         )
 
     def compute(self, responses, docs, **kwargs):
@@ -1546,7 +1523,7 @@ def parse_refusal_judge_response(text: str) -> bool | None:
     return None
 
 
-class LucioleRagRefusalJudge(_OfflineCapableJudge):
+class LucioleRagRefusalJudge(JudgeLLM):
     """Semantic refusal detection on UNANSWERABLE rows.
 
     Complements the pattern-based ``refusal_format_compliance``: it credits a
@@ -1571,6 +1548,7 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
             short_judge_name="refusal_judge",
             url=url,
             max_tokens=_judge_max_tokens(judge_backend, 256),
+            backend_options=_judge_backend_options(judge_backend),
         )
 
     def compute(self, responses, docs, **kwargs):
