@@ -20,6 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import json
 import logging
 from types import SimpleNamespace
 
@@ -102,6 +103,31 @@ def test_parse_failure_logs_raw_response(caplog):
 def test_factual_parser_reads_past_a_lone_reasoning_end_tag():
     response = 'Draft: {"score": 2, "refused": true} hmm no.</think>\n{"score": 5, "refused": false}'
     assert luciole_rag.parse_factual_judge_response(response) == {"score": 5, "refused": False}
+
+
+@pytest.mark.parametrize("tag", ["</think>", "[/THINK]", "<think>", "[THINK]", "<think>draft</think>"])
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "{}",
+        "```json\n{}\n```",
+        "Result: {}",
+        '<think>Draft: {{"score": 5, "refused": true}}</think>\n{}',
+        'Draft: {{"score": 5, "refused": true}}[/THINK]\n{}',
+    ],
+)
+def test_judge_parsers_preserve_reasoning_tags_inside_json(tag, wrapper):
+    verdict = json.dumps({"score": 1, "refused": False, "justification": f'The response quotes "{tag}".'})
+    response = wrapper.format(verdict)
+    assert luciole_rag.parse_factual_judge_response(response) == {"score": 1, "refused": False}
+    assert luciole_rag.parse_refusal_judge_response(response) is False
+
+
+def test_quoted_end_tag_does_not_close_an_unfinished_trace():
+    draft = json.dumps({"score": 5, "refused": True, "justification": "Draft mentions </think>."})
+    response = "<think>Considering " + draft
+    assert luciole_rag.parse_factual_judge_response(response) is None
+    assert luciole_rag.parse_refusal_judge_response(response) is None
 
 
 @pytest.mark.parametrize("verdict", ['{"score": 5, "justification": "correct"}', '{"score": 5, "refused": null}'])

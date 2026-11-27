@@ -561,6 +561,31 @@ _REASONING_END_RE = re.compile(r"</think>|\[/THINK\]", re.IGNORECASE)
 
 
 def _extract_json(text: str) -> dict:
+    # Protect complete JSON objects before removing reasoning: a justification
+    # may quote a reasoning tag literally. Draft objects inside a trace are
+    # protected too, but their placeholders are removed with that trace.
+    decoder = json.JSONDecoder()
+    objects = {}
+    prefix = "__JUDGE_JSON_"
+    while prefix in text:
+        prefix = "_" + prefix
+    parts = []
+    cursor = 0
+    for match in re.finditer(r"\{", text):
+        if match.start() < cursor:
+            continue
+        try:
+            _, length = decoder.raw_decode(text[match.start() :])
+        except json.JSONDecodeError:
+            continue
+        end = match.start() + length
+        placeholder = f"{prefix}{len(objects)}__"
+        objects[placeholder] = text[match.start() : end]
+        parts.extend((text[cursor : match.start()], placeholder))
+        cursor = end
+    parts.append(text[cursor:])
+    text = "".join(parts)
+
     # A reasoning judge's trace may hold braces or draft verdicts: read the final
     # answer only, and nothing when the trace ran out of budget. When the chat
     # template opened the trace in the prompt, only the vllm backend puts the
@@ -570,6 +595,8 @@ def _extract_json(text: str) -> dict:
     if ends:
         text = text[ends[-1].end() :]
     text = strip_reasoning_tags(text, unclosed="drop", ignore_case=True)
+    for placeholder, obj in objects.items():
+        text = text.replace(placeholder, obj)
     try:
         return json.loads(text)
     except json.JSONDecodeError:
