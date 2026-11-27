@@ -184,10 +184,11 @@ LLM-as-judge factual and refusal evaluation, opt-in via
 ``LUCIOLE_RAG_USE_JUDGE=1``. Backend is set by ``LUCIOLE_RAG_JUDGE_BACKEND``
 (default ``litellm``); for a custom OpenAI-compatible endpoint set
 ``LLM_API_URL``, ``OPENAI_API_KEY`` and ``LLM_MODEL`` (with the ``openai/``
-prefix). A judge that reasons before its JSON verdict needs a larger output
-budget than the defaults (512 tokens for the factual judge, 256 for the
+prefix). A remote judge that reasons before its JSON verdict needs a larger
+output budget than the defaults (512 tokens for the factual judge, 256 for the
 refusal judge), or the verdict is truncated and the row dropped as a parse
 failure: set ``LUCIOLE_RAG_JUDGE_MAX_TOKENS`` (e.g. 6000) for both judges.
+Local judges default to 6000, unless thinking is disabled on the vllm judge.
 
 Compute nodes without outbound network (Jean Zay) need the local ``vllm``
 backend: set ``LUCIOLE_RAG_JUDGE_BACKEND=vllm`` and point ``LLM_MODEL`` at
@@ -198,9 +199,9 @@ released the evaluated model, so it can take most of the GPU
 the run share one engine, so the model loads once. Verdicts are sampled as the
 judge model's ``generation_config`` recommends, with a fixed seed, in the
 checkpoint's dtype. A reasoning judge thinks unless
-``LUCIOLE_RAG_JUDGE_ENABLE_THINKING=0``: give it the budget above, its trace is
-stripped before the verdict is read, and a trace cut by the budget counts as
-unreadable. ``LIGHTEVAL_JUDGE_VLLM_KWARGS`` passes further engine arguments,
+``LUCIOLE_RAG_JUDGE_ENABLE_THINKING=0`` (vllm only; the transformers judge keeps
+its template's default): its trace is stripped before the verdict is read, and
+a trace cut by the budget counts as unreadable. ``LIGHTEVAL_JUDGE_VLLM_KWARGS`` passes further engine arguments,
 e.g. ``{"quantization": "fp8"}`` to halve the memory of bf16 weights.
 
 A remote backend on a node without network fails every call: the run
@@ -369,7 +370,9 @@ _EDGE_QUOTES = " \t\n\"'«»“”‘’"
 
 
 def _normalize_quote(text: str) -> str:
-    return _normalize_spaces(text.replace("’", "'").replace("‘", "'").replace("\u00a0", " "))
+    return _normalize_spaces(
+        text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"').replace("\u00a0", " ")
+    )
 
 
 def excerpt_is_verbatim(excerpt: str | None, chunk: str) -> bool:
@@ -554,9 +557,18 @@ def compute_answer_em_fuzzy(
     return 1.0 if overlap >= threshold else 0.0
 
 
+_REASONING_END_RE = re.compile(r"</think>|\[/THINK\]", re.IGNORECASE)
+
+
 def _extract_json(text: str) -> dict:
     # A reasoning judge's trace may hold braces or draft verdicts: read the final
-    # answer only, and nothing when the trace ran out of budget.
+    # answer only, and nothing when the trace ran out of budget. When the chat
+    # template opened the trace in the prompt, only the vllm backend puts the
+    # start tag back: elsewhere the trace ends in a lone end tag, so everything
+    # up to the last end tag is trace.
+    ends = list(_REASONING_END_RE.finditer(text))
+    if ends:
+        text = text[ends[-1].end() :]
     text = strip_reasoning_tags(text, unclosed="drop", ignore_case=True)
     try:
         return json.loads(text)
@@ -788,6 +800,15 @@ _LABEL_TITLE_RE = re.compile(r"(Table|Paragraph) \d+")
 _WORD_RE = re.compile(r"\w{3,}")
 
 
+# convert_openrag_to_luciole suffixes a file name repeated within a row
+# ("report.pdf [2]"): chunks of one file share the name without the suffix.
+_TITLE_REPEAT_RE = re.compile(r" \[\d+\]\Z")
+
+
+def _base_title(title: str) -> str:
+    return _TITLE_REPEAT_RE.sub("", title)
+
+
 def _title_kind(title: str) -> str | None:
     match = _LABEL_TITLE_RE.fullmatch(title)
     return match.group(1) if match else None
@@ -859,7 +880,7 @@ def _select_backfill(
         source_id, candidate_title, candidate = pool.chunks[i]
         if source_id == row_id or candidate in present_documents or _title_kind(candidate_title) != kind:
             continue
-        if kind is None and candidate_title in present_titles:
+        if kind is None and _base_title(candidate_title) in present_titles:
             continue
         # A chunk stating the answer would make the row answerable again.
         if answer and compute_answer_em(candidate, answer, language=language):
@@ -907,7 +928,7 @@ def luciole_rag_prompt(
         kept = [i for i in range(len(retrieved)) if i not in support_set]
         if backfill_pool is not None and backfill_pool.chunks:
             rng = random.Random(f"backfill:{row_id}")
-            present_titles, present_documents = set(titles), set(retrieved)
+            present_titles, present_documents = {_base_title(t) for t in titles}, set(retrieved)
             for i in sorted(support_set):
                 replacement = _select_backfill(
                     titles[i],
@@ -924,7 +945,7 @@ def luciole_rag_prompt(
                 if replacement is None:
                     continue
                 titles[i], retrieved[i] = replacement
-                present_titles.add(titles[i])
+                present_titles.add(_base_title(titles[i]))
                 present_documents.add(retrieved[i])
                 kept.append(i)
             kept.sort()
@@ -1195,7 +1216,10 @@ def parse_factual_judge_response(text: str) -> dict | None:
         return None
     try:
         parsed = _extract_json(text)
-        refused = _parse_refused(parsed)
+        # Judges often leave the flag out of an ordinary answer's verdict: read
+        # it as no refusal, so those rows are kept. A verdict without a valid
+        # score is still dropped below.
+        refused = _parse_refused(parsed) if parsed.get("refused") is not None else False
         try:
             score = int(parsed["score"])
         except (KeyError, TypeError, ValueError):
@@ -1249,6 +1273,20 @@ _VLLM_JUDGE_OPTIONS = {
 }
 
 
+# A local judge thinks unless told not to: give it room for its trace, or the
+# verdict is cut and the row dropped. LUCIOLE_RAG_JUDGE_MAX_TOKENS overrides.
+_REASONING_JUDGE_MAX_TOKENS = 6000
+_THINKING_DISABLED = _ENABLE_THINKING in ("0", "false", "no", "off")
+
+
+def _judge_max_tokens(judge_backend: str, default: int) -> int:
+    if _JUDGE_MAX_TOKENS:
+        return _JUDGE_MAX_TOKENS
+    if judge_backend in _LOCAL_JUDGE_BACKENDS and not (judge_backend == "vllm" and _THINKING_DISABLED):
+        return _REASONING_JUDGE_MAX_TOKENS
+    return default
+
+
 class _OfflineCapableJudge(JudgeLLM):
     """``JudgeLLM`` that builds ``JudgeLM`` directly for the local backends.
 
@@ -1271,6 +1309,11 @@ class _OfflineCapableJudge(JudgeLLM):
         max_tokens: int,
     ):
         if judge_backend in _LOCAL_JUDGE_BACKENDS:
+            if judge_backend == "transformers" and _ENABLE_THINKING:
+                logger.warning(
+                    "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
+                    "the transformers judge keeps its chat template's default."
+                )
             self.short_judge_name = short_judge_name
             self.judge = JudgeLM(
                 model=judge_model_name,
@@ -1312,7 +1355,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
             judge_backend=judge_backend,
             short_judge_name="factual_judge",
             url=url,
-            max_tokens=_JUDGE_MAX_TOKENS or 512,
+            max_tokens=_judge_max_tokens(judge_backend, 512),
         )
 
     def compute(self, responses, docs, **kwargs):
@@ -1458,7 +1501,7 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
             judge_backend=judge_backend,
             short_judge_name="refusal_judge",
             url=url,
-            max_tokens=_JUDGE_MAX_TOKENS or 256,
+            max_tokens=_judge_max_tokens(judge_backend, 256),
         )
 
     def compute(self, responses, docs, **kwargs):

@@ -62,6 +62,9 @@ def test_parse_refusal_judge_response_rejects_ambiguous_output(response):
         ('<think>Draft: {"refused": false}. No, it declines.</think>\n{"refused": true}', True),
         # Trace cut by the budget: no verdict, even if the trace holds one.
         ('<think>Draft: {"refused": true} but let me check', None),
+        # Start tag left in the prompt by the chat template: only the end tag is generated.
+        ('Draft: {"refused": false}. No, it declines.</think>\n{"refused": true}', True),
+        ('Draft: {"refused": false}. [/THINK] {"refused": true}', True),
     ],
 )
 def test_parse_refusal_judge_response_reads_past_reasoning(response, expected):
@@ -94,6 +97,42 @@ def test_parse_failure_logs_raw_response(caplog):
     with caplog.at_level(logging.WARNING, logger=luciole_rag.__name__):
         assert luciole_rag.parse_refusal_judge_response("not JSON") is None
     assert "Raw response #1: 'not JSON'" in caplog.text
+
+
+def test_factual_parser_reads_past_a_lone_reasoning_end_tag():
+    response = 'Draft: {"score": 2, "refused": true} hmm no.</think>\n{"score": 5, "refused": false}'
+    assert luciole_rag.parse_factual_judge_response(response) == {"score": 5, "refused": False}
+
+
+@pytest.mark.parametrize("verdict", ['{"score": 5, "justification": "correct"}', '{"score": 5, "refused": null}'])
+def test_factual_parser_reads_a_missing_refused_flag_as_no_refusal(verdict):
+    assert luciole_rag.parse_factual_judge_response(verdict) == {"score": 5, "refused": False}
+
+
+def test_factual_parser_drops_a_verdict_with_neither_score_nor_flag():
+    assert luciole_rag.parse_factual_judge_response('{"justification": "?"}') is None
+
+
+@pytest.mark.parametrize(
+    ("backend", "thinking", "expected"),
+    [
+        ("litellm", "", (512, 256)),
+        ("vllm", "", (6000, 6000)),
+        ("vllm", "0", (512, 256)),
+        ("transformers", "0", (6000, 6000)),
+    ],
+)
+def test_local_judges_get_room_to_reason(monkeypatch, backend, thinking, expected):
+    monkeypatch.setattr(luciole_rag, "_JUDGE_MAX_TOKENS", None)
+    monkeypatch.setattr(luciole_rag, "_THINKING_DISABLED", thinking == "0")
+    budgets = (luciole_rag._judge_max_tokens(backend, 512), luciole_rag._judge_max_tokens(backend, 256))
+    assert budgets == expected
+    monkeypatch.setattr(luciole_rag, "_JUDGE_MAX_TOKENS", 9000)
+    assert luciole_rag._judge_max_tokens(backend, 512) == 9000
+
+
+def test_curly_double_quotes_count_as_verbatim():
+    assert luciole_rag.excerpt_is_verbatim('the so-called "core" business', "It is the so-called “core” business.")
 
 
 def test_factual_parser_keeps_false_refusal_populated():
@@ -356,6 +395,22 @@ def test_replacement_takes_over_a_positional_label(drop_all):
     assert "| other table |" in doc.specific["context"]
 
 
+def test_backfill_skips_other_chunks_of_the_dropped_file(drop_all):
+    rows = _rag_rows(
+        ("q1", ["report.pdf", "other.pdf"], ["Ada was born in London.", "b"], [0], "London"),
+        (
+            "q2",
+            ["notes.pdf", "report.pdf [2]", "misc.pdf"],
+            ["x", "Ada Lovelace was born in the capital.", "Ada Lovelace's life was short."],
+            [],
+            "",
+        ),
+    )
+    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0), backfill_pool=luciole_rag.BackfillPool(rows))
+    assert "report.pdf [2]" not in doc.specific["chunk_titles"]
+    assert doc.specific["chunk_titles"] == ["misc.pdf", "other.pdf"]
+
+
 def test_every_subset_has_a_source():
     assert set(luciole_rag.DATASET_SUBSETS) == set(luciole_rag.DATASET_SOURCES)
     tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
@@ -393,6 +448,8 @@ def test_convert_openrag_row():
     }
     unanswerable = convert_row({**row, "answerable": False, "contexts": [chunk("a", "x.pdf", "distractor")]})
     assert (unanswerable["supporting_index"], unanswerable["answer"]) == ([], "")
+    with pytest.raises(ValueError, match="answerable=False"):
+        convert_row({**row, "answerable": False})
 
 
 def test_generic_variants_have_no_refusal_format_metrics():

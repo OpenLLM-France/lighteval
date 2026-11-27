@@ -28,7 +28,7 @@ import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Callable, Literal, Optional
 
 from huggingface_hub import AsyncInferenceClient, InferenceTimeoutError
@@ -280,7 +280,15 @@ class JudgeLM:
         if judge_backend == "litellm":
             self.backend_options = LitellmBackendOptions(**self.backend_options)
         elif judge_backend == "vllm" and not isinstance(self.backend_options, VllmBackendOptions):
-            self.backend_options = VllmBackendOptions(**self.backend_options)
+            # The vllm judge used to ignore its options: keep ignoring those meant for litellm
+            # (e.g. concurrent_requests), while a misspelt vllm option still fails.
+            known = {f.name for f in fields(VllmBackendOptions)}
+            other = sorted({f.name for f in fields(LitellmBackendOptions)} & set(self.backend_options) - known)
+            if other:
+                logger.warning(f"Ignoring litellm backend options for the vllm judge: {other}")
+            self.backend_options = VllmBackendOptions(
+                **{k: v for k, v in self.backend_options.items() if k not in other}
+            )
 
         # Validate that hf_provider is specified when using inference-providers backend
         if self.backend == "inference-providers" and self.hf_provider is None:
@@ -404,7 +412,7 @@ class JudgeLM:
 
         # clean up the vllm pipeline and free up memory, unless the engine is shared
         if self.pipe is not None and self.backend == "vllm" and not self.backend_options.share_engine:
-            del self.pipe
+            _shutdown_vllm_engine(self.pipe)
             self.pipe = None
 
         return scores, prompts, responses
