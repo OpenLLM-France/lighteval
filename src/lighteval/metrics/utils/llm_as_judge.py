@@ -73,7 +73,8 @@ class VllmBackendOptions:
 
     Attributes:
         temperature (float | None): Sampling temperature. None takes the judge model's
-            ``generation_config``. Defaults to 0.8.
+            ``generation_config``, and decodes greedily when it recommends none.
+            Defaults to 0.8.
         top_p (float | None): Nucleus sampling. None takes the judge model's
             ``generation_config``. Defaults to 0.95.
         seed (int | None): Per-request sampling seed, so that a sampled judge gives the
@@ -158,6 +159,14 @@ def _load_vllm_judge(model: str, options: VllmBackendOptions) -> tuple:
     return loaded
 
 
+def _recommended_sampling(engine) -> dict | None:
+    """The sampling fields the model's generation_config sets, or None if unknown."""
+    try:
+        return dict(engine.llm_engine.model_config.get_diff_sampling_param())
+    except Exception:
+        return None
+
+
 def _vllm_judge_sampling_params(engine, max_tokens: int, options: VllmBackendOptions):
     from vllm import SamplingParams
 
@@ -181,6 +190,10 @@ def _vllm_judge_sampling_params(engine, max_tokens: int, options: VllmBackendOpt
     }
     if options.temperature is not None:
         params["temperature"] = options.temperature
+    elif (recommended := _recommended_sampling(engine)) is not None and "temperature" not in recommended:
+        # vLLM falls back to temperature 1.0: a judge with no recommendation
+        # (an instruct model) decodes greedily instead.
+        params["temperature"] = 0.0
     if options.top_p is not None:
         params["top_p"] = options.top_p
     return SamplingParams.from_optional(**params, max_tokens=max_tokens, seed=options.seed)

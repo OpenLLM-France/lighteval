@@ -202,7 +202,8 @@ released the evaluated model, so it can take most of the GPU
 (``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``, e.g. 0.9). Both judges and every subset of
 the run share one engine, so the model loads once. Verdicts are sampled as the
 judge model's ``generation_config`` recommends, with a fixed seed, in the
-checkpoint's dtype. A reasoning judge thinks unless
+checkpoint's dtype; a judge with no recommendation, or with thinking disabled,
+decodes greedily. A reasoning judge thinks unless
 ``LUCIOLE_RAG_JUDGE_ENABLE_THINKING=0`` (vllm only; the transformers judge keeps
 its template's default): its trace is stripped before the verdict is read, and
 a trace cut by the budget counts as unreadable. ``LIGHTEVAL_JUDGE_VLLM_KWARGS`` passes further engine arguments,
@@ -1309,11 +1310,14 @@ _LOCAL_JUDGE_BACKENDS = ("vllm", "transformers")
 # vllm judge: one engine shared by both judges and every subset (the model is
 # loaded once), the sampling the judge model recommends in its generation_config
 # (reasoning models loop under greedy decoding) with a fixed seed so verdicts
-# repeat across runs, and the checkpoint's dtype. LUCIOLE_RAG_JUDGE_ENABLE_THINKING
-# (0/1) overrides the chat template's thinking default; unset keeps it.
+# repeat across runs, and the checkpoint's dtype. A judge that does not reason
+# (no recommendation, or thinking disabled) decodes greedily.
+# LUCIOLE_RAG_JUDGE_ENABLE_THINKING (0/1) overrides the chat template's thinking
+# default; unset keeps it.
 _ENABLE_THINKING = os.getenv("LUCIOLE_RAG_JUDGE_ENABLE_THINKING", "").strip().lower()
+_THINKING_DISABLED = _ENABLE_THINKING in ("0", "false", "no", "off")
 _VLLM_JUDGE_OPTIONS = {
-    "temperature": None,
+    "temperature": 0.0 if _THINKING_DISABLED else None,
     "top_p": None,
     "seed": 0,
     "dtype": "auto",
@@ -1327,7 +1331,6 @@ _VLLM_JUDGE_OPTIONS = {
 # A local judge thinks unless told not to: give it room for its trace, or the
 # verdict is cut and the row dropped. LUCIOLE_RAG_JUDGE_MAX_TOKENS overrides.
 _REASONING_JUDGE_MAX_TOKENS = 6000
-_THINKING_DISABLED = _ENABLE_THINKING in ("0", "false", "no", "off")
 
 
 def _judge_max_tokens(judge_backend: str, default: int) -> int:

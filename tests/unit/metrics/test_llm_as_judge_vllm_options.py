@@ -20,6 +20,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from lighteval.metrics.utils import llm_as_judge
@@ -79,3 +82,28 @@ def test_engine_kwargs_from_environment(monkeypatch):
     assert kwargs["gpu_memory_utilization"] == 0.9
     assert kwargs["quantization"] == "fp8"
     assert kwargs["dtype"] == "auto"
+
+
+def _engine(recommended):
+    defaults = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.0} | recommended
+    defaults |= {"repetition_penalty": 1.0, "presence_penalty": 0.0, "frequency_penalty": 0.0}
+    return SimpleNamespace(
+        get_default_sampling_params=lambda: SimpleNamespace(**defaults),
+        llm_engine=SimpleNamespace(model_config=SimpleNamespace(get_diff_sampling_param=lambda: recommended)),
+    )
+
+
+@pytest.mark.parametrize(
+    ("recommended", "temperature", "expected"),
+    [
+        ({"temperature": 0.6, "top_p": 0.95}, None, 0.6),  # reasoning judge: its recommendation
+        ({}, None, 0.0),  # no recommendation: greedy, not vLLM's 1.0
+        ({}, 0.3, 0.3),  # explicit temperature wins
+    ],
+)
+def test_judge_sampling_temperature(monkeypatch, recommended, temperature, expected):
+    sampling = SimpleNamespace(from_optional=lambda **kwargs: kwargs)
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=sampling))
+    options = VllmBackendOptions(temperature=temperature, top_p=None, seed=0)
+    params = llm_as_judge._vllm_judge_sampling_params(_engine(recommended), 64, options)
+    assert params["temperature"] == expected
