@@ -596,10 +596,13 @@ def _extract_json(text: str) -> dict:
     # answer only, and nothing when the trace ran out of budget. When the chat
     # template opened the trace in the prompt, only the vllm backend puts the
     # start tag back: elsewhere the trace ends in a lone end tag, so everything
-    # up to the last end tag is trace.
+    # up to the last end tag is trace. Unless no verdict follows it and the
+    # output opens with one: then the tag is a stray after the verdict.
     ends = list(_REASONING_END_RE.finditer(text))
     if ends:
-        text = text[ends[-1].end() :]
+        before, after = text[: ends[-1].start()], text[ends[-1].end() :]
+        opens_with_verdict = re.match(rf"\s*(?:```(?:json)?\s*)?{re.escape(prefix)}\d+__", before)
+        text = before if prefix not in after and opens_with_verdict else after
     text = strip_reasoning_tags(text, unclosed="drop", ignore_case=True)
     for placeholder, obj in objects.items():
         text = text.replace(placeholder, obj)

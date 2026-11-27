@@ -66,6 +66,11 @@ def test_parse_refusal_judge_response_rejects_ambiguous_output(response):
         # Start tag left in the prompt by the chat template: only the end tag is generated.
         ('Draft: {"refused": false}. No, it declines.</think>\n{"refused": true}', True),
         ('Draft: {"refused": false}. [/THINK] {"refused": true}', True),
+        # A stray end tag after the verdict.
+        ('{"refused": true} trailing </think>', True),
+        ('```json\n{"refused": false}\n```\nNote: the response ends with </think>.', False),
+        # A trace that ends without a verdict after it has none.
+        ('Draft: {"refused": true} hmm.</think>', None),
     ],
 )
 def test_parse_refusal_judge_response_reads_past_reasoning(response, expected):
