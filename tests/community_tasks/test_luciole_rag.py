@@ -437,6 +437,11 @@ def test_backfill_skips_other_chunks_of_the_dropped_file(drop_all):
     assert doc.specific["chunk_titles"] == ["misc.pdf", "other.pdf"]
 
 
+def test_title_hashes_are_not_repeat_numbers():
+    assert luciole_rag._base_title("Churchill est un féroce opposant [995327580172]").endswith("[995327580172]")
+    assert luciole_rag._base_title("report.pdf [12]") == "report.pdf"
+
+
 def test_every_subset_has_a_source():
     assert set(luciole_rag.DATASET_SUBSETS) == set(luciole_rag.DATASET_SOURCES)
     tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}

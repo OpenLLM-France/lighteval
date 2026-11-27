@@ -829,7 +829,9 @@ _WORD_RE = re.compile(r"\w{3,}")
 
 # convert_openrag_to_luciole suffixes a file name repeated within a row
 # ("report.pdf [2]"): chunks of one file share the name without the suffix.
-_TITLE_REPEAT_RE = re.compile(r" \[\d+\]\Z")
+# Short numbers only: newsquadfr titles end in a 12-character hash, sometimes
+# all digits ("... [995327580172]").
+_TITLE_REPEAT_RE = re.compile(r" \[\d{1,3}\]\Z")
 
 
 def _base_title(title: str) -> str:
