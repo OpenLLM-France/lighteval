@@ -86,11 +86,12 @@ def convert_row(row: dict) -> dict:
     titles = disambiguated_titles([str(c.get("filename") or "") for c in contexts])
     supporting = [i for i, c in enumerate(contexts) if c.get("role") in SUPPORTING_ROLES]
     # The task reads a row as unanswerable from its supporting chunks, not from
-    # the answerable flag: the two must agree, or a row is scored without gold.
-    if bool(supporting) != bool(row["answerable"]):
-        raise ValueError(
-            f"Row {row['id']!r}: answerable={row['answerable']} but {len(supporting)} supporting chunk(s)"
-        )
+    # the answerable flag. An answerable row whose evidence was not retrieved
+    # (possible in the "reranked" split) is rightly unanswerable from its
+    # context; an unanswerable row with supporting chunks would be scored
+    # against an empty answer.
+    if supporting and not row["answerable"]:
+        raise ValueError(f"Row {row['id']!r}: answerable=False but {len(supporting)} supporting chunk(s)")
 
     return {
         "id": row["id"],

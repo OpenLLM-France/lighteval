@@ -497,6 +497,9 @@ def test_convert_openrag_row():
     assert (unanswerable["supporting_index"], unanswerable["answer"]) == ([], "")
     with pytest.raises(ValueError, match="answerable=False"):
         convert_row({**row, "answerable": False})
+    # Evidence not retrieved ("reranked" split): unanswerable from its context.
+    unretrieved = convert_row({**row, "contexts": [chunk("a", "x.pdf", "distractor")]})
+    assert (unretrieved["supporting_index"], unretrieved["answer"]) == ([], "5")
 
 
 def test_generic_variants_have_no_refusal_format_metrics():
