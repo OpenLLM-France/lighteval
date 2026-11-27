@@ -150,6 +150,8 @@ Read from the environment when the module is imported, except the row count:
 - ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset but
   ``openrag_bench`` from this repo, unpinned.
 - ``LUCIOLE_RAG_USE_JUDGE`` (default 0) and the judge variables: see Judge.
+  The ``<subset>_generic`` variants have no refusal metric without it, and
+  warn so.
 - Row count: lighteval's ``--max-samples N``. lighteval shuffles the rows
   with seed 42 and keeps the first N, so a given N always picks the same rows.
 
@@ -187,12 +189,24 @@ budget than the defaults (512 tokens for the factual judge, 256 for the
 refusal judge), or the verdict is truncated and the row dropped as a parse
 failure: set ``LUCIOLE_RAG_JUDGE_MAX_TOKENS`` (e.g. 6000) for both judges.
 
-Compute nodes without outbound network (Jean Zay) need a local backend: set
-``LUCIOLE_RAG_JUDGE_BACKEND=vllm`` (or ``transformers``) and point
-``LLM_MODEL`` at judge weights on disk, sizing the judge's share of the GPU
-with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``. Running the eval with ``--save-details``
-and judging the saved details off-cluster afterwards avoids the in-job judge
-entirely.
+Compute nodes without outbound network (Jean Zay) need the local ``vllm``
+backend: set ``LUCIOLE_RAG_JUDGE_BACKEND=vllm`` and point ``LLM_MODEL`` at
+judge weights on disk (or a cached repo id with ``HF_HUB_OFFLINE=1``), leaving
+``LLM_API_URL`` unset. The judge loads after generation, once lighteval has
+released the evaluated model, so it can take most of the GPU
+(``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``, e.g. 0.9). Both judges and every subset of
+the run share one engine, so the model loads once. Verdicts are sampled as the
+judge model's ``generation_config`` recommends, with a fixed seed, in the
+checkpoint's dtype. A reasoning judge thinks unless
+``LUCIOLE_RAG_JUDGE_ENABLE_THINKING=0``: give it the budget above, its trace is
+stripped before the verdict is read, and a trace cut by the budget counts as
+unreadable. ``LIGHTEVAL_JUDGE_VLLM_KWARGS`` passes further engine arguments,
+e.g. ``{"quantization": "fp8"}`` to halve the memory of bf16 weights.
+
+A remote backend on a node without network fails every call: the run
+completes with empty judge metrics. The task warns when the judge is on with a
+remote backend and ``HF_HUB_OFFLINE`` set, and logs an error when more than
+20% of a batch's verdicts are unreadable.
 """
 
 import collections
@@ -541,7 +555,9 @@ def compute_answer_em_fuzzy(
 
 
 def _extract_json(text: str) -> dict:
-    text = text.strip()
+    # A reasoning judge's trace may hold braces or draft verdicts: read the final
+    # answer only, and nothing when the trace ran out of budget.
+    text = strip_reasoning_tags(text, unclosed="drop", ignore_case=True)
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -556,7 +572,27 @@ def _extract_json(text: str) -> dict:
 
 
 _JUDGE_PARSE_LOG_LIMIT = int(os.getenv("LUCIOLE_RAG_JUDGE_PARSE_LOG_LIMIT", "5"))
+# Share of unreadable verdicts above which a judge's batch is reported as an error:
+# the rows drop out of the judge metrics, so a judge that cannot be reached or runs
+# out of budget would otherwise only show as a smaller denominator.
+_JUDGE_FAILURE_ERROR_RATE = 0.2
 _judge_parse_failure_counts: dict[str, int] = {}
+
+
+def _report_judge_failures(judge_name: str, verdicts: list) -> None:
+    failed = sum(verdict is None for verdict in verdicts)
+    if not failed:
+        return
+    rate = failed / len(verdicts)
+    message = (
+        f"{judge_name}: {failed}/{len(verdicts)} verdicts unreadable ({rate:.0%}), "
+        "left out of the judge metrics. Check the judge's reachability and output budget "
+        "(LUCIOLE_RAG_JUDGE_MAX_TOKENS)."
+    )
+    if rate > _JUDGE_FAILURE_ERROR_RATE:
+        logger.error(message)
+    else:
+        logger.warning(message)
 
 
 def _log_judge_parse_failure(judge_name: str, text: object, exc: Exception) -> None:
@@ -1195,19 +1231,32 @@ _JUDGE_MAX_TOKENS = int(os.getenv("LUCIOLE_RAG_JUDGE_MAX_TOKENS") or 0) or None
 _DEFAULT_JUDGE_BACKEND = os.getenv("LUCIOLE_RAG_JUDGE_BACKEND", "litellm").strip().lower()
 _LOCAL_JUDGE_BACKENDS = ("vllm", "transformers")
 
+# vllm judge: one engine shared by both judges and every subset (the model is
+# loaded once), the sampling the judge model recommends in its generation_config
+# (reasoning models loop under greedy decoding) with a fixed seed so verdicts
+# repeat across runs, and the checkpoint's dtype. LUCIOLE_RAG_JUDGE_ENABLE_THINKING
+# (0/1) overrides the chat template's thinking default; unset keeps it.
+_ENABLE_THINKING = os.getenv("LUCIOLE_RAG_JUDGE_ENABLE_THINKING", "").strip().lower()
+_VLLM_JUDGE_OPTIONS = {
+    "temperature": None,
+    "top_p": None,
+    "seed": 0,
+    "dtype": "auto",
+    "share_engine": True,
+    "chat_template_kwargs": (
+        {"enable_thinking": _ENABLE_THINKING in ("1", "true", "yes", "on")} if _ENABLE_THINKING else None
+    ),
+}
+
 
 class _OfflineCapableJudge(JudgeLLM):
     """``JudgeLLM`` that builds ``JudgeLM`` directly for the local backends.
 
-    ``backend_options`` is litellm-only, and the parent validates ``vllm`` /
-    ``transformers`` against the HF Hub -- harmless offline today only because
-    ``list_models`` returns an unconsumed generator. Bypassing both keeps the
-    air-gapped path from depending on that. Weights load lazily, on the first
-    judge call; the judge then shares the job's GPUs with the evaluated model,
-    so size its share with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL`` and
-    ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``. Note that lighteval hardcodes
-    ``temperature=0.8`` for the vllm backend, so that judge is stochastic
-    across runs.
+    Bypass the parent's HF Hub validation for local weights. Weights load
+    lazily, after generation has released the evaluated model. The vLLM
+    judges share one engine and use the checkpoint's recommended sampling
+    with a fixed seed; size the engine with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``
+    and ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``.
     """
 
     def __init__(
@@ -1231,6 +1280,7 @@ class _OfflineCapableJudge(JudgeLLM):
                 url=None,
                 api_key=None,
                 max_tokens=max_tokens,
+                backend_options=_VLLM_JUDGE_OPTIONS if judge_backend == "vllm" else None,
             )
             return
 
@@ -1295,6 +1345,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
                 supporting_facts=sf_lists,
                 context=contexts,
             )
+            _report_judge_failures("Factual judge", scores)
             for idx, parsed in zip(keep_idx, scores):
                 scored[idx] = parsed
 
@@ -1440,6 +1491,7 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
                 options=[None] * len(questions),
                 golds=[""] * len(questions),
             )
+            _report_judge_failures("Refusal judge", refusals)
             for idx, refused in zip(keep_idx, refusals):
                 scored[idx] = refused
 
@@ -1518,6 +1570,13 @@ DATASET_AVAIL_SPLITS = {
 # sample). Enable with LUCIOLE_RAG_USE_JUDGE=1.
 _USE_JUDGE = os.getenv("LUCIOLE_RAG_USE_JUDGE", "0").strip().lower() in ("1", "true", "yes", "on")
 _JUDGE_METRICS = [luciole_rag_factual_judge, luciole_rag_refusal_judge] if _USE_JUDGE else []
+if _USE_JUDGE and _DEFAULT_JUDGE_BACKEND not in _LOCAL_JUDGE_BACKENDS and os.getenv("HF_HUB_OFFLINE"):
+    logger.warning(
+        "luciole_rag judge on the remote %r backend with HF_HUB_OFFLINE set: on a node without "
+        "outbound network every verdict fails and the judge metrics come out empty. Use "
+        "LUCIOLE_RAG_JUDGE_BACKEND=vllm with local judge weights there.",
+        _DEFAULT_JUDGE_BACKEND,
+    )
 _RAG_METRICS = {
     "strict": [luciole_rag_sample_metrics, *_JUDGE_METRICS],
     "generic": [luciole_rag_generic_sample_metrics, *_JUDGE_METRICS],
@@ -1554,8 +1613,18 @@ def _backfill_pool(subset: str) -> BackfillPool:
     return BackfillPool(rows)
 
 
+@functools.cache
+def _warn_generic_without_judge() -> None:
+    logger.warning(
+        "luciole_rag generic variants measure refusals with the judge only: without "
+        "LUCIOLE_RAG_USE_JUDGE=1 their results hold no refusal metric."
+    )
+
+
 def _subset_prompt(subset: str, refusal_rule: str = "strict"):
     def prompt(line, task_name: str | None = None) -> Doc:
+        if refusal_rule == "generic" and not _USE_JUDGE:
+            _warn_generic_without_judge()
         pool = _backfill_pool(subset) if DROP_RATIO > 0 else None
         return luciole_rag_prompt(line, task_name, backfill_pool=pool, refusal_rule=refusal_rule)
 

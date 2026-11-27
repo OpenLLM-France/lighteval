@@ -55,6 +55,40 @@ def test_parse_refusal_judge_response_rejects_ambiguous_output(response):
     assert luciole_rag.parse_refusal_judge_response(response) is None
 
 
+@pytest.mark.parametrize(
+    ("response", "expected"),
+    [
+        # Trace closed: only the verdict after it counts, not the draft inside.
+        ('<think>Draft: {"refused": false}. No, it declines.</think>\n{"refused": true}', True),
+        # Trace cut by the budget: no verdict, even if the trace holds one.
+        ('<think>Draft: {"refused": true} but let me check', None),
+    ],
+)
+def test_parse_refusal_judge_response_reads_past_reasoning(response, expected):
+    assert luciole_rag.parse_refusal_judge_response(response) is expected
+
+
+def test_judge_failures_logged_as_error_above_threshold(caplog):
+    with caplog.at_level(logging.WARNING, logger=luciole_rag.__name__):
+        luciole_rag._report_judge_failures("Refusal judge", [True, None, None, False])
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+    assert "2/4 verdicts unreadable (50%)" in caplog.text
+
+
+def test_judge_failures_below_threshold_only_warn(caplog):
+    with caplog.at_level(logging.WARNING, logger=luciole_rag.__name__):
+        luciole_rag._report_judge_failures("Refusal judge", [True] * 9 + [None])
+        luciole_rag._report_judge_failures("Refusal judge", [True, False])
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
+
+
+def test_vllm_judge_shares_one_engine_with_recommended_sampling():
+    judge = luciole_rag.LucioleRagRefusalJudge(judge_model_name="/weights/judge", judge_backend="vllm")
+    options = judge.judge.backend_options
+    assert options.share_engine and options.seed == 0 and options.dtype == "auto"
+    assert options.temperature is None and options.top_p is None
+
+
 def test_parse_failure_logs_raw_response(caplog):
     luciole_rag._judge_parse_failure_counts.clear()
     with caplog.at_level(logging.WARNING, logger=luciole_rag.__name__):

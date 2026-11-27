@@ -22,6 +22,8 @@
 
 
 import asyncio
+import gc
+import json
 import logging
 import os
 import time
@@ -36,7 +38,7 @@ from tqdm import tqdm
 from tqdm.asyncio import tqdm_asyncio
 
 from lighteval.utils.imports import raise_if_package_not_available, vllm_get_tokenizer
-from lighteval.utils.utils import as_list
+from lighteval.utils.utils import DEFAULT_REASONING_TAG_PAIRS, as_list
 
 
 logging.getLogger("openai").setLevel(logging.ERROR)
@@ -65,6 +67,140 @@ class LitellmBackendOptions:
     increase_max_tokens_for_reasoning: bool = True
 
 
+@dataclass
+class VllmBackendOptions:
+    """Options for the vLLM judge backend. The defaults keep the historical behaviour.
+
+    Attributes:
+        temperature (float | None): Sampling temperature. None takes the judge model's
+            ``generation_config``. Defaults to 0.8.
+        top_p (float | None): Nucleus sampling. None takes the judge model's
+            ``generation_config``. Defaults to 0.95.
+        seed (int | None): Per-request sampling seed, so that a sampled judge gives the
+            same verdicts across runs. Defaults to None (unseeded).
+        dtype (str): Weights dtype of the judge engine. "auto" keeps the checkpoint's,
+            which bf16 models need (they can overflow in float16). Defaults to "float16".
+        chat_template_kwargs (dict | None): Extra variables for the judge's chat template,
+            e.g. ``{"enable_thinking": False}``. Defaults to None.
+        share_engine (bool): Keep the engine after a batch and share it with every judge
+            asking for the same model and engine settings, instead of loading the model
+            again for each judge and each task. A judge on another model releases it
+            first. Defaults to False (the engine is dropped after each batch).
+
+    The engine itself is sized with the ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``,
+    ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL`` and ``LIGHTEVAL_JUDGE_ENFORCE_EAGER`` environment
+    variables, and ``LIGHTEVAL_JUDGE_VLLM_KWARGS`` (a JSON object) adds any other
+    ``vllm.LLM`` argument, e.g. ``{"quantization": "fp8"}``.
+    """
+
+    temperature: float | None = 0.8
+    top_p: float | None = 0.95
+    seed: int | None = None
+    dtype: str = "float16"
+    chat_template_kwargs: dict | None = None
+    share_engine: bool = False
+
+
+# Engines kept by judges with ``share_engine``, keyed by their vllm.LLM arguments.
+_SHARED_VLLM_ENGINES: dict[str, tuple] = {}
+
+
+def _vllm_engine_kwargs(model: str, options: VllmBackendOptions) -> dict:
+    kwargs = {
+        "model": model,
+        "max_model_len": int(os.environ.get("LIGHTEVAL_JUDGE_MAX_MODEL_LEN", 65536)),
+        "gpu_memory_utilization": float(os.environ.get("LIGHTEVAL_JUDGE_GPU_MEM_UTIL", 0.8)),
+        # LIGHTEVAL_JUDGE_ENFORCE_EAGER=1 disables CUDA graphs for the judge engine.
+        # Needed on some GPUs (e.g. NVIDIA GB10 / vLLM 0.27), where the judge's cudagraph
+        # replay hangs on the last batch. Off by default (unchanged elsewhere).
+        "enforce_eager": os.environ.get("LIGHTEVAL_JUDGE_ENFORCE_EAGER", "").lower() in ("1", "true", "yes"),
+        "dtype": options.dtype,
+    }
+    kwargs.update(json.loads(os.environ.get("LIGHTEVAL_JUDGE_VLLM_KWARGS") or "{}"))
+    return kwargs
+
+
+def _shutdown_vllm_engine(engine) -> None:
+    """Release an engine's GPU memory: with the V1 engine, dropping the last
+    reference is not enough until the engine core is shut down.
+    """
+    engine_core = getattr(getattr(engine, "llm_engine", None), "engine_core", None)
+    if engine_core is not None and hasattr(engine_core, "shutdown"):
+        try:
+            engine_core.shutdown()
+        except Exception as e:
+            logger.warning(f"Could not shut down the vLLM judge engine: {e}")
+    gc.collect()
+    try:
+        import torch
+
+        torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _load_vllm_judge(model: str, options: VllmBackendOptions) -> tuple:
+    """Return ``(engine, tokenizer)``, reusing a shared engine when ``share_engine`` allows it."""
+    from vllm import LLM
+
+    kwargs = _vllm_engine_kwargs(model, options)
+    key = json.dumps(kwargs, sort_keys=True, default=str)
+    if options.share_engine and key in _SHARED_VLLM_ENGINES:
+        return _SHARED_VLLM_ENGINES[key]
+    # Only one shared engine at a time: a judge on another model takes the GPU.
+    for other in list(_SHARED_VLLM_ENGINES):
+        _shutdown_vllm_engine(_SHARED_VLLM_ENGINES.pop(other)[0])
+
+    tokenizer = vllm_get_tokenizer(model, tokenizer_mode="auto")
+    loaded = (LLM(**kwargs), tokenizer)
+    if options.share_engine:
+        _SHARED_VLLM_ENGINES[key] = loaded
+    return loaded
+
+
+def _vllm_judge_sampling_params(engine, max_tokens: int, options: VllmBackendOptions):
+    from vllm import SamplingParams
+
+    if options.temperature is not None and options.top_p is not None:
+        return SamplingParams(
+            temperature=options.temperature, top_p=options.top_p, max_tokens=max_tokens, seed=options.seed
+        )
+    # Start from the sampling the model recommends in its generation_config.
+    defaults = engine.get_default_sampling_params()
+    params = {
+        name: getattr(defaults, name)
+        for name in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+        )
+    }
+    if options.temperature is not None:
+        params["temperature"] = options.temperature
+    if options.top_p is not None:
+        params["top_p"] = options.top_p
+    return SamplingParams.from_optional(**params, max_tokens=max_tokens, seed=options.seed)
+
+
+def _reopen_reasoning(rendered_prompt: str, output: str) -> str:
+    """Put back the reasoning start tag that a chat template wrote into the prompt.
+
+    Templates that open the reasoning block themselves (Qwen3: ``<think>\n`` after the
+    assistant header) leave the trace without its start tag in the generated text, so
+    it cannot be told from the answer. With the tag back, a finished trace is a
+    complete ``<think>...</think>`` block and a truncated one an unclosed block.
+    """
+    tail = rendered_prompt.rstrip()
+    for start_tag, _ in DEFAULT_REASONING_TAG_PAIRS:
+        if tail.endswith(start_tag):
+            return start_tag + output
+    return output
+
+
 class JudgeLM:
     """A class representing a judge for evaluating answers using either the chosen backend.
 
@@ -80,7 +216,8 @@ class JudgeLM:
         hf_provider (Literal["black-forest-labs", "cerebras", "cohere", "fal-ai", "fireworks-ai",
             "inference-providers", "hyperbolic", "nebius", "novita", "openai", "replicate", "sambanova", "together"] | None):
             The HuggingFace provider when using the inference-providers backend.
-        backend_options (dict | None): Options for the backend. Currently only supported for litellm.
+        backend_options (dict | None): Options for the backend, for litellm (LitellmBackendOptions)
+            and vllm (VllmBackendOptions).
 
     Methods:
         evaluate_answer: Evaluates an answer using the OpenAI API or Transformers library.
@@ -142,6 +279,8 @@ class JudgeLM:
         # Override backend options dictionary with the corresponding dataclass to ensure all specified options are valid
         if judge_backend == "litellm":
             self.backend_options = LitellmBackendOptions(**self.backend_options)
+        elif judge_backend == "vllm" and not isinstance(self.backend_options, VllmBackendOptions):
+            self.backend_options = VllmBackendOptions(**self.backend_options)
 
         # Validate that hf_provider is specified when using inference-providers backend
         if self.backend == "inference-providers" and self.hf_provider is None:
@@ -167,20 +306,12 @@ class JudgeLM:
 
             case "vllm":
                 raise_if_package_not_available("vllm")
-                if self.pipe is None:
-                    from vllm import LLM, SamplingParams
-
-                    self.sampling_params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=self.max_tokens)
-                    self.tokenizer = vllm_get_tokenizer(self.model, tokenizer_mode="auto")
-                    self.pipe = LLM(
-                        model=self.model,
-                        max_model_len=int(os.environ.get("LIGHTEVAL_JUDGE_MAX_MODEL_LEN", 65536)),
-                        gpu_memory_utilization=float(os.environ.get("LIGHTEVAL_JUDGE_GPU_MEM_UTIL", 0.8)),
-                        # LIGHTEVAL_JUDGE_ENFORCE_EAGER=1 disables CUDA graphs for the judge engine.
-                        # Needed on some GPUs (e.g. NVIDIA GB10 / vLLM 0.27), where the judge's cudagraph
-                        # replay hangs on the last batch. Off by default (unchanged elsewhere).
-                        enforce_eager=os.environ.get("LIGHTEVAL_JUDGE_ENFORCE_EAGER", "").lower() in ("1", "true", "yes"),
-                        dtype="float16",
+                # Another judge may have evicted and shut down our shared engine.
+                # Resolve the cache on every call rather than trust self.pipe.
+                if self.pipe is None or self.backend_options.share_engine:
+                    self.pipe, self.tokenizer = _load_vllm_judge(self.model, self.backend_options)
+                    self.sampling_params = _vllm_judge_sampling_params(
+                        self.pipe, self.max_tokens, self.backend_options
                     )
                 return self.__call_vllm
 
@@ -271,8 +402,8 @@ class JudgeLM:
         responses = judge_function(prompts)
         scores = [self.process_judge_response(response) for response in responses]
 
-        # clean up the vllm pipeline and free up memory
-        if self.pipe is not None and self.backend == "vllm":
+        # clean up the vllm pipeline and free up memory, unless the engine is shared
+        if self.pipe is not None and self.backend == "vllm" and not self.backend_options.share_engine:
             del self.pipe
             self.pipe = None
 
@@ -299,23 +430,30 @@ class JudgeLM:
         return score, prompt, response
 
     def __call_transformers(self, prompt):
-        response = self.pipe(prompt)[0]["generated_text"]
-        response = response[-1]["content"]
-        return response
+        if not prompt:
+            return []
+        single_chat = isinstance(prompt[0], dict)
+        responses = self.pipe(prompt)
+        if single_chat:
+            return responses[0]["generated_text"][-1]["content"]
+        return [response[0]["generated_text"][-1]["content"] for response in responses]
 
     def __call_vllm(self, prompt):
         # add_generation_prompt=True opens the assistant turn so the model answers instead of derailing.
         # Render each chat to a STRING (tokenize=False) and let vLLM tokenize it. Passing token ids is
         # fragile: apply_chat_template(tokenize=True) may return a BatchEncoding (not a plain list[int])
         # depending on the tokenizer, and vLLM then chokes ("'>' not supported between str and int").
-        rendered = [self.tokenizer.apply_chat_template(p, add_generation_prompt=True, tokenize=False) for p in prompt]
+        template_kwargs = self.backend_options.chat_template_kwargs or {}
+        rendered = [
+            self.tokenizer.apply_chat_template(p, add_generation_prompt=True, tokenize=False, **template_kwargs)
+            for p in prompt
+        ]
         output = self.pipe.generate(
             rendered,
             sampling_params=self.sampling_params,
             use_tqdm=True,
         )
-        outputs = [out.outputs[0].text for out in output]
-        return outputs
+        return [_reopen_reasoning(r, out.outputs[0].text) for r, out in zip(rendered, output)]
 
     def __call_litellm(self, prompts):  # noqa: C901
         import litellm
@@ -346,6 +484,10 @@ class JudgeLM:
                     }
                     if max_new_tokens is not None:
                         kwargs["max_tokens"] = max_new_tokens
+                    if self.url is not None:
+                        kwargs["api_base"] = self.url
+                    if self.api_key is not None:
+                        kwargs["api_key"] = self.api_key
 
                     response = litellm.completion(**kwargs)
                     text = response.choices[0].message.content
