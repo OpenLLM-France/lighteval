@@ -437,14 +437,26 @@ class JudgeLM:
 
         return score, prompt, response
 
+    def __reopen_transformers_reasoning(self, chat, output):
+        # As for vllm: put back a reasoning start tag the chat template opened in the
+        # prompt, so that a trace cut by the budget is an unclosed block, not an answer.
+        try:
+            rendered = self.pipe.tokenizer.apply_chat_template(chat, add_generation_prompt=True, tokenize=False)
+        except Exception:
+            return output
+        return _reopen_reasoning(rendered, output) if isinstance(rendered, str) else output
+
     def __call_transformers(self, prompt):
         if not prompt:
             return []
         single_chat = isinstance(prompt[0], dict)
         responses = self.pipe(prompt)
         if single_chat:
-            return responses[0]["generated_text"][-1]["content"]
-        return [response[0]["generated_text"][-1]["content"] for response in responses]
+            return self.__reopen_transformers_reasoning(prompt, responses[0]["generated_text"][-1]["content"])
+        return [
+            self.__reopen_transformers_reasoning(chat, response[0]["generated_text"][-1]["content"])
+            for chat, response in zip(prompt, responses)
+        ]
 
     def __call_vllm(self, prompt):
         # add_generation_prompt=True opens the assistant turn so the model answers instead of derailing.

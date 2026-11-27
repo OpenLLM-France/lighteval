@@ -139,6 +139,13 @@ def test_transformers_single_answer_still_returns_text():
     assert judge.evaluate_answer("question", "answer") == ("parsed verdict", _messages("question"), "verdict")
 
 
+def test_transformers_puts_back_a_reasoning_tag_opened_by_the_template():
+    judge = JudgeLM("judge", _messages, str, "transformers")
+    judge.pipe = Mock(return_value=[[{"generated_text": [{"role": "assistant", "content": "cut trace {draft}"}]}]])
+    judge.pipe.tokenizer = SimpleNamespace(apply_chat_template=lambda *args, **kwargs: "<|assistant|>\n<think>\n")
+    assert _batch(judge, ("question",))[2] == ["<think>cut trace {draft}"]
+
+
 @pytest.mark.parametrize("explicit_endpoint", [True, False])
 def test_litellm_forwards_endpoint_and_key_without_overriding_defaults(monkeypatch, explicit_endpoint):
     completion = Mock(

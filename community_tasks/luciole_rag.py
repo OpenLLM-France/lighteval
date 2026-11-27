@@ -189,6 +189,10 @@ output budget than the defaults (512 tokens for the factual judge, 256 for the
 refusal judge), or the verdict is truncated and the row dropped as a parse
 failure: set ``LUCIOLE_RAG_JUDGE_MAX_TOKENS`` (e.g. 6000) for both judges.
 Local judges default to 6000, unless thinking is disabled on the vllm judge.
+When the judge's chat template opens the reasoning block in the prompt
+(Qwen3.5+), a remote endpoint must split the trace off itself (vLLM
+``--reasoning-parser``): a trace cut by the budget carries no tag and cannot
+be told from a verdict. The local backends put the tag back.
 
 Compute nodes without outbound network (Jean Zay) need the local ``vllm``
 backend: set ``LUCIOLE_RAG_JUDGE_BACKEND=vllm`` and point ``LLM_MODEL`` at
