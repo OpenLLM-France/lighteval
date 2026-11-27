@@ -200,6 +200,13 @@ def test_empty_excerpts_are_not_verbatim(excerpt, expected):
     assert luciole_rag.excerpt_is_verbatim(excerpt, "In 2019 the margin was 89. The rest … followed.") is expected
 
 
+@pytest.mark.parametrize(
+    ("excerpt", "expected"), [("Alpha … The Beta", True), ("The Beta … Alpha", False), ("Alpha … Alpha", False)]
+)
+def test_elided_pieces_must_keep_their_order(excerpt, expected):
+    assert luciole_rag.excerpt_is_verbatim(excerpt, "Alpha appeared before The Beta.") is expected
+
+
 def test_curly_double_quotes_count_as_verbatim():
     assert luciole_rag.excerpt_is_verbatim('the so-called "core" business', "It is the so-called “core” business.")
 

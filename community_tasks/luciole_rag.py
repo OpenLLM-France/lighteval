@@ -389,7 +389,8 @@ def _normalize_quote(text: str) -> str:
 
 def excerpt_is_verbatim(excerpt: str | None, chunk: str) -> bool:
     """Whether ``excerpt`` is copied from ``chunk``, ignoring case, spacing,
-    surrounding quotes and ``...`` elisions.
+    surrounding quotes and ``...`` elisions. The pieces around an elision must
+    appear in the chunk in the order quoted.
     """
     if excerpt is None:
         return False
@@ -400,7 +401,13 @@ def excerpt_is_verbatim(excerpt: str | None, chunk: str) -> bool:
     pieces = [_normalize_quote(p.strip(_EDGE_QUOTES)) for p in _ELISION_RE.split(excerpt)]
     pieces = [p for p in pieces if p]
     source = _normalize_quote(chunk)
-    return bool(pieces) and all(p in source for p in pieces)
+    position = 0
+    for piece in pieces:
+        found = source.find(piece, position)
+        if found < 0:
+            return False
+        position = found + len(piece)
+    return bool(pieces)
 
 
 def evaluate_citations(
