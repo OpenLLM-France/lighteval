@@ -490,6 +490,29 @@ def test_title_hashes_are_not_repeat_numbers():
     assert luciole_rag._base_title("report.pdf [12]") == "report.pdf"
 
 
+@pytest.mark.parametrize(
+    ("cited", "required", "expected"),
+    [
+        ([2], [2], (1.0, 1.0, 1.0)),  # the generating chunk alone is enough
+        ([4], [2], (1.0, 1.0, 1.0)),  # an alternative stands in for it
+        ([2], None, (1.0, 0.25, 0.4)),  # without required, every chunk counts
+        ([2, 9], [2, 7], (0.5, 0.5, 0.5)),  # two required, one cited
+    ],
+)
+def test_citation_recall_over_a_sufficient_set(cited, required, expected):
+    assert luciole_rag.evaluate_citations(cited, [2, 4, 6, 7], required=required) == pytest.approx(expected)
+
+
+def test_required_index_flows_to_the_doc(monkeypatch):
+    monkeypatch.setattr(luciole_rag, "DROP_RATIO", 0.0)
+    monkeypatch.setattr(luciole_rag, "SHUFFLE_CHUNKS", False)
+    row = {"id": "q", "query": "q?", "titles": ["a", "b", "c"], "retrieved_documents": ["x", "y", "z"]}
+    doc = luciole_rag.luciole_rag_prompt(row | {"supporting_index": [0, 2], "required_index": [2], "answer": "z"})
+    assert (doc.specific["supporting_chunk_ids"], doc.specific["required_chunk_ids"]) == ([1, 3], [3])
+    doc = luciole_rag.luciole_rag_prompt(row | {"supporting_index": [0, 2], "answer": "z"})
+    assert doc.specific["required_chunk_ids"] == [1, 3]
+
+
 def test_every_subset_has_a_source():
     assert set(luciole_rag.DATASET_SUBSETS) == set(luciole_rag.DATASET_SOURCES)
     tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
@@ -523,6 +546,7 @@ def test_convert_openrag_row():
         "retrieved_documents": ["a", "b", "c", "d"],
         "titles": ["report.pdf", "report.pdf [2]", "other.pdf", "report.pdf [3]"],
         "supporting_index": [1, 2],
+        "required_index": [1],
         "answer": "5",
     }
     unanswerable = convert_row({**row, "answerable": False, "contexts": [chunk("a", "x.pdf", "distractor")]})

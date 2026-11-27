@@ -34,6 +34,10 @@ Row schema (one per example)
 - ``supporting_index``: list[int], zero-based indices of gold/supporting chunks
 - ``answer``: expected answer (empty when ``supporting_index`` is empty,
   marking the row as unanswerable)
+- ``required_index`` (optional): the supporting chunks a complete answer must
+  cite. Without it every supporting chunk is required. OpenRAG Bench sets it to
+  the chunks its question was generated from; its other supporting chunks are
+  alternative evidence, which can stand in for a required one.
 
 Tasks
 -----
@@ -400,22 +404,30 @@ def evaluate_citations(
     cited: list[int],
     expected: list[int],
     *,
+    required: list[int] | None = None,
     misquoted: set[int] = frozenset(),
 ) -> tuple[float | None, float | None, float | None]:
     """Citation precision/recall/F1 over distinct chunk numbers. A
     ``misquoted`` number still counts as cited but never as correct.
+
+    ``expected`` holds every chunk that supports the answer, ``required`` the
+    ones a complete answer cites (default: all of ``expected``). Recall is over
+    the required count, and a cited alternative stands in for a required chunk
+    left uncited: citing the one table row that gives the answer is full
+    recall, even when other chunks restate it.
 
     Citing nothing when sources were expected gives recall 0 and F1 0;
     precision stays None there, since it is undefined without citations.
     """
     cited_dedup = set(cited)
     expected_dedup = set(expected)
+    required_dedup = (set(required) & expected_dedup) if required else expected_dedup
     if not cited_dedup and not expected_dedup:
         return None, None, None
 
     correct = len((cited_dedup & expected_dedup) - misquoted)
     precision = correct / len(cited_dedup) if cited_dedup else None
-    recall = correct / len(expected_dedup) if expected_dedup else None
+    recall = min(1.0, correct / len(required_dedup)) if required_dedup else None
     f1 = None
     if precision is not None and recall is not None:
         f1 = 0.0 if (precision + recall) == 0 else 2 * precision * recall / (precision + recall)
@@ -987,6 +999,8 @@ def luciole_rag_prompt(
     retrieved = list(line.get("retrieved_documents") or [])
     titles = list(line.get("titles") or [])
     supporting_index = [int(i) for i in (line.get("supporting_index") or [])]
+    required_index = line.get("required_index")
+    required_index = None if required_index is None else [int(i) for i in required_index]
     answer = (line.get("answer") or "").strip()
     row_id = line.get("id", "")
 
@@ -1041,11 +1055,14 @@ def luciole_rag_prompt(
     if drop_supports:
         effective_gold_titles: list[str] = []
         gold_chunk_ids: list[int] = []
+        required_chunk_ids: list[int] = []
         is_unanswerable = True
         reference_answer = ""
     else:
         effective_gold_titles = [titles[i] for i in support_set]
         gold_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in support_set)
+        required_set = support_set if required_index is None else support_set & set(required_index)
+        required_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in required_set)
         is_unanswerable = len(support_set) == 0
         reference_answer = answer
 
@@ -1064,6 +1081,7 @@ def luciole_rag_prompt(
             "chunk_documents": kept_documents,
             "supporting_facts_titles": effective_gold_titles,
             "supporting_chunk_ids": gold_chunk_ids,
+            "required_chunk_ids": required_chunk_ids,
             "is_unanswerable": is_unanswerable,
             "reference_answer": reference_answer,
             "instruction_as_system": True,
@@ -1157,6 +1175,7 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
     def _scores(self, model_response, doc):
         spec = doc.specific or {}
         gold_ids = [int(n) for n in spec.get("supporting_chunk_ids", []) or []]
+        required_ids = [int(n) for n in spec.get("required_chunk_ids", []) or []] or None
         chunks = list(spec.get("chunk_documents", []) or [])
         is_unanswerable = bool(spec.get("is_unanswerable", False))
         reference_answer = spec.get("reference_answer", "") or ""
@@ -1191,8 +1210,10 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
 
         answer_em = compute_answer_em(response_text, reference_answer, language=spec.get("language", "en"))
         answer_em_fuzzy = compute_answer_em_fuzzy(response_text, reference_answer)
-        precision_strict, recall_strict, citation_f1_strict = evaluate_citations(cited, gold_ids, misquoted=misquoted)
-        precision_fuzzy, recall_fuzzy, citation_f1_fuzzy = evaluate_citations(cited, gold_ids)
+        precision_strict, recall_strict, citation_f1_strict = evaluate_citations(
+            cited, gold_ids, required=required_ids, misquoted=misquoted
+        )
+        precision_fuzzy, recall_fuzzy, citation_f1_fuzzy = evaluate_citations(cited, gold_ids, required=required_ids)
 
         return {
             "answer_em": answer_em,
