@@ -586,6 +586,9 @@ def parse_jev_answers(response: dict) -> dict:
         supported = float(response["answers"]["reference_answer_supported"]["noul"])
     except (KeyError, TypeError, ValueError):
         return {"verdict": "unparsed", "raw": response}
+    # An unknown choice or a probability out of [0, 1] would otherwise pass as unanswerable.
+    if choice not in JEV_QUESTIONS["answerability"]["criteria"] or not 0.0 <= supported <= 1.0:
+        return {"verdict": "unparsed", "raw": response}
     if choice == "answerable":
         verdict = "answerable"
     elif supported >= JEV_MAX_REFERENCE_SUPPORTED:

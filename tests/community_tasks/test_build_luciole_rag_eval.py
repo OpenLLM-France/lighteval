@@ -247,6 +247,14 @@ def test_parse_jev_answers():
     assert build.parse_jev_answers(_jev_response("partially_answerable", 0.6))["verdict"] == "reference_supported"
     assert build.parse_jev_answers(_jev_response("answerable", 0.1))["verdict"] == "answerable"
     assert build.parse_jev_answers({"answers": {}})["verdict"] == "unparsed"
+    # Invalid answers must not pass as unanswerable.
+    for choice, supported in [
+        ("unknown", 0.1),
+        ("unanswerable", 1.5),
+        ("unanswerable", -0.1),
+        ("unanswerable", float("nan")),
+    ]:
+        assert build.parse_jev_answers(_jev_response(choice, supported))["verdict"] == "unparsed"
 
 
 class FakeJev:
