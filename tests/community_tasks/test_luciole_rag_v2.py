@@ -22,6 +22,8 @@
 
 import json
 import logging
+import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -587,3 +589,45 @@ def test_subset_language_beats_the_guess(monkeypatch):
 def test_tasks_declare_only_the_published_split():
     for task in luciole_rag.TASKS_TABLE:
         assert list(task.hf_avail_splits) == list(task.evaluation_splits)
+
+
+def test_refusal_judge_f1_counts_the_corpus():
+    # 2 correct refusals, 2 false refusals, 1 missed refusal: F1 = 4/7.
+    outcomes = ["tp", "tp", "fp", "fp", "fn", "tn", None]
+    result = luciole_rag._refusal_judge_f1_aggregate(outcomes)
+    assert result["refusal_judge_f1"] == pytest.approx(4 / 7)
+    assert "refusal_judge_f1_stderr" in result
+    assert math.isnan(luciole_rag._refusal_judge_f1_aggregate(["tn", None])["refusal_judge_f1"])
+
+
+def test_both_judges_feed_refusal_precision_and_f1():
+    from lighteval.metrics import apply_metric
+
+    # Answerable rows: the factual judge says refused for "Sorry"; unanswerable
+    # rows: the refusal judge says refused for "Sorry", unreadable for "???".
+    def factual_batch(questions, answers, **kwargs):
+        return [{"score": 1 if a == "Sorry" else 5, "refused": a == "Sorry"} for a in answers], [], []
+
+    def refusal_batch(questions, answers, **kwargs):
+        return [{"Sorry": True, "???": None}.get(a, False) for a in answers], [], []
+
+    factual = object.__new__(luciole_rag.LucioleRagFactualJudge)
+    factual.judge = SimpleNamespace(evaluate_answer_batch=factual_batch)
+    refusal = object.__new__(luciole_rag.LucioleRagRefusalJudge)
+    refusal.judge = SimpleNamespace(evaluate_answer_batch=refusal_batch)
+    metrics = [
+        replace(luciole_rag.luciole_rag_factual_judge, sample_level_fn=factual),
+        replace(luciole_rag.luciole_rag_refusal_judge, sample_level_fn=refusal),
+    ]
+    rows = [(False, "Paris"), (False, "Sorry"), (True, "Sorry"), (True, "Sorry"), (True, "Lyon"), (True, "???")]
+    docs = [SimpleNamespace(query="q", specific={"is_unanswerable": u, "reference_answer": "Paris"}) for u, _ in rows]
+    responses = [SimpleNamespace(final_text=[text]) for _, text in rows]
+    outputs = apply_metric(responses, docs, metrics)
+    assert [o.get("refusal_judge_f1") for o in outputs] == ["tn", "fp", "tp", "tp", "fn", None]
+    aggregation = {}
+    for metric in metrics:
+        aggregation |= metric.corpus_level_fn
+    precision = aggregation["refusal_judge_precision"]([o.get("refusal_judge_precision") for o in outputs])
+    f1 = aggregation["refusal_judge_f1"]([o.get("refusal_judge_f1") for o in outputs])
+    assert precision["refusal_judge_precision"] == pytest.approx(2 / 3)
+    assert f1["refusal_judge_f1"] == pytest.approx(4 / 6)  # 2 TP, 1 FP, 1 FN

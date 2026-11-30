@@ -102,6 +102,15 @@ on Luciole-1B the two differ by ~30 points, so a low pattern score means
 both. Read ``refusal_judge_recall`` with ``refusal_judge_coverage``, the share
 of unanswerable rows whose verdict could be read.
 
+``refusal_judge_precision`` and ``refusal_judge_f1`` put the two judges
+together, refusal as the positive class: the refusal judge decides on the
+unanswerable rows (refused: true positive, else false negative), the factual
+judge's ``refused`` flag on the answerable rows (refused: false positive).
+Precision is the share of judged refusals that fall on unanswerable rows, and
+the F1 is computed on the corpus, 2·TP / (2·TP + FP + FN); rows whose verdict
+could not be read are left out. Both need the two judges, so they exist only
+with ``LUCIOLE_RAG_USE_JUDGE=1``.
+
 Citation metrics
 ----------------
 Citations are scored on chunk numbers against the supporting chunks, so
@@ -973,6 +982,31 @@ def _rag_corpus_aggregators(metric_names: list[str]) -> dict[str, object]:
     return {name: _nanmean_skip_none_with_stderr(name) for name in metric_names}
 
 
+# Per-row outcome of the judged refusal decision, refusal being the positive
+# class: the refusal judge writes "tp" / "fn" on unanswerable rows, the factual
+# judge "fp" / "tn" on answerable ones (see refusal_judge_f1).
+_REFUSAL_OUTCOMES = ("tp", "fn", "fp", "tn")
+
+
+def _refusal_f1(outcomes: list[str]) -> float:
+    tp, fp, fn = (outcomes.count(o) for o in ("tp", "fp", "fn"))
+    return 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else float("nan")
+
+
+def _refusal_judge_f1_aggregate(values) -> dict[str, float]:
+    """Corpus F1 of the judged refusals, with a bootstrap stderr (fixed seed)."""
+    outcomes = [v for v in values if v in _REFUSAL_OUTCOMES]
+    f1 = _refusal_f1(outcomes)
+    result = {"refusal_judge_f1": f1}
+    if len(outcomes) > 1 and not np.isnan(f1):
+        rng = np.random.default_rng(0)
+        samples = [
+            _refusal_f1([outcomes[i] for i in rng.integers(0, len(outcomes), len(outcomes))]) for _ in range(200)
+        ]
+        result["refusal_judge_f1_stderr"] = float(np.nanstd(samples))
+    return result
+
+
 # ── per-sample metric grouping ──────────────────────────────────────
 
 
@@ -1369,6 +1403,10 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
                     "factual_judge_accuracy_ge_5": 1.0 if score >= 5 else 0.0,
                     "factual_judge_accuracy_ge_4": 1.0 if score >= 4 else 0.0,
                     "false_refusal_judge": 1.0 if parsed["refused"] else 0.0,
+                    # Answerable row: a refusal is a false positive. Written only
+                    # here, so the refusal judge's rows are not overwritten.
+                    "refusal_judge_precision": 0.0 if parsed["refused"] else None,
+                    "refusal_judge_f1": "fp" if parsed["refused"] else "tn",
                 }
             )
 
@@ -1506,16 +1544,34 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
             elif refused is None:  # unreadable verdict
                 results.append({"refusal_judge_recall": None, "refusal_judge_coverage": 0.0})
             else:
-                results.append({"refusal_judge_recall": 1.0 if refused else 0.0, "refusal_judge_coverage": 1.0})
+                results.append(
+                    {
+                        "refusal_judge_recall": 1.0 if refused else 0.0,
+                        "refusal_judge_coverage": 1.0,
+                        # Unanswerable row: written only here (see the factual judge).
+                        "refusal_judge_precision": 1.0 if refused else None,
+                        "refusal_judge_f1": "tp" if refused else "fn",
+                    }
+                )
         return results
 
 
+# refusal_judge_precision and refusal_judge_f1 also take the factual judge's
+# rows: declared here, written by both judges.
 luciole_rag_refusal_judge = SampleLevelMetricGrouping(
-    metric_name=["refusal_judge_recall", "refusal_judge_coverage"],
-    higher_is_better={"refusal_judge_recall": True, "refusal_judge_coverage": True},
+    metric_name=["refusal_judge_recall", "refusal_judge_coverage", "refusal_judge_precision", "refusal_judge_f1"],
+    higher_is_better={
+        "refusal_judge_recall": True,
+        "refusal_judge_coverage": True,
+        "refusal_judge_precision": True,
+        "refusal_judge_f1": True,
+    },
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagRefusalJudge(),
-    corpus_level_fn=_rag_corpus_aggregators(["refusal_judge_recall", "refusal_judge_coverage"]),
+    corpus_level_fn=_rag_corpus_aggregators(
+        ["refusal_judge_recall", "refusal_judge_coverage", "refusal_judge_precision"]
+    )
+    | {"refusal_judge_f1": _refusal_judge_f1_aggregate},
     batched_compute=True,
 )
 
