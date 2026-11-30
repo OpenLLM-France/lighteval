@@ -1,0 +1,274 @@
+# MIT License
+
+# Copyright (c) 2024 The HuggingFace Team
+
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+import json
+
+from community_tasks import build_luciole_rag_eval as build
+
+
+QUERY = "Where was Ada Lovelace born?"
+
+
+def _rag_rows(*rows):
+    """Columns of rows given as ``(id, titles, documents, supporting_index, answer)``."""
+    keys = ("id", "titles", "retrieved_documents", "supporting_index", "answer")
+    return {key: [row[k] for row in rows] for k, key in enumerate(keys)}
+
+
+def _row(columns, i):
+    return {key: values[i] for key, values in columns.items()} | {"query": QUERY}
+
+
+def _clone(rows, i=0, excluded=frozenset()):
+    return build.make_unanswerable(_row(rows, i), build.BackfillPool(rows), excluded)
+
+
+def test_removed_supports_are_replaced_one_for_one():
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron", "Babbage"], ["Ada was born in London.", "b", "c"], [0], "London"),
+        ("q2", ["Ada Lovelace (play)", "Paris"], ["A play about Ada Lovelace's life.", "London is large."], [], ""),
+    )
+    clone = _clone(rows)
+    # The chunk about the play shares the question's words; the one stating
+    # the answer is rejected.
+    assert clone["titles"] == ["Ada Lovelace (play)", "Byron", "Babbage"]
+    assert clone["backfilled_index"] == [0]
+    assert clone["supporting_index"] == [] and clone["answer"] == ""
+    assert clone["source_answer"] == "London" and clone["synthetic_unanswerable"]
+
+
+def test_removed_supports_are_dropped_when_nothing_is_eligible():
+    rows = _rag_rows(("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"))
+    clone = _clone(rows)
+    assert clone["titles"] == ["Byron"] and clone["backfilled_index"] == []
+
+
+def test_excluded_documents_are_not_drawn_again():
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
+        ("q2", ["Ada Lovelace (play)", "Ada Lovelace (film)"], ["A play about Ada Lovelace.", "A film."], [], ""),
+    )
+    assert _clone(rows)["retrieved_documents"][0] == "A play about Ada Lovelace."
+    excluded = frozenset({"A play about Ada Lovelace."})
+    assert _clone(rows, excluded=excluded)["retrieved_documents"][0] == "A film."
+
+
+def test_replacement_takes_over_a_positional_label():
+    rows = _rag_rows(
+        ("q1", ["Table 1", "Paragraph 1"], ["| gold |", "text"], [0], "5"),
+        ("q2", ["Paragraph 1", "Table 1"], ["other text", "| other table |"], [], ""),
+    )
+    clone = _clone(rows)
+    assert clone["titles"] == ["Table 1", "Paragraph 1"]
+    assert clone["retrieved_documents"][0] == "| other table |"
+
+
+def test_backfill_skips_other_chunks_of_the_removed_file():
+    rows = _rag_rows(
+        ("q1", ["report.pdf", "other.pdf"], ["Ada was born in London.", "b"], [0], "London"),
+        (
+            "q2",
+            ["notes.pdf", "report.pdf [2]", "misc.pdf"],
+            ["x", "Ada Lovelace was born in the capital.", "Ada Lovelace's life was short."],
+            [],
+            "",
+        ),
+    )
+    assert _clone(rows)["titles"] == ["misc.pdf", "other.pdf"]
+
+
+def test_clones_renumber_repeated_file_names():
+    rows = _rag_rows(
+        (
+            "q1",
+            ["report.pdf", "report.pdf [2]", "notes.pdf", "report.pdf [3]"],
+            ["Ada was born in London.", "a", "b", "c"],
+            [0],
+            "London",
+        ),
+        ("q2", ["misc.pdf", "misc.pdf [2]"], ["x", "Ada Lovelace's life was short."], [], ""),
+    )
+    # No numbered name without its predecessors: "misc.pdf [2]" arrives alone.
+    assert _clone(rows)["titles"] == ["misc.pdf", "report.pdf", "notes.pdf", "report.pdf [2]"]
+
+
+def test_title_hashes_are_not_repeat_numbers():
+    assert build.base_title("Churchill est un féroce opposant [995327580172]").endswith("[995327580172]")
+    assert build.base_title("report.pdf [12]") == "report.pdf"
+
+
+def test_parse_context_verdict():
+    documents = ["Ada was born in London.", "Byron wrote poems."]
+    answerable = '{"answerable": true, "evidence": ["born in London"], "missing": "", "reason": "x"}'
+    verdict = build.parse_context_verdict(answerable, documents)
+    assert (verdict["verdict"], verdict["evidence_chunks"]) == ("answerable", [0])
+    # A quote that is not in the documents does not make the row answerable.
+    invented = '{"answerable": true, "evidence": ["born in Paris"], "missing": "", "reason": "x"}'
+    assert build.parse_context_verdict(invented, documents)["verdict"] == "ambiguous"
+    missing = '<think>{"answerable": true}</think>{"answerable": false, "evidence": [], "missing": "birthplace"}'
+    assert build.parse_context_verdict(missing, documents)["verdict"] == "unanswerable"
+    assert build.parse_context_verdict('{"answerable": false, "missing": ""}', documents)["verdict"] == "ambiguous"
+    assert build.parse_context_verdict("no verdict", documents)["verdict"] == "unparsed"
+
+
+class FakeJudge:
+    """Says answerable, quoting it, while the context holds ``leak``."""
+
+    model = "fake"
+
+    def __init__(self, leak):
+        self.leak, self.calls = leak, 0
+
+    def __call__(self, query, answer, context):
+        self.calls += 1
+        if self.leak in context:
+            return json.dumps({"answerable": True, "evidence": [self.leak], "missing": "", "reason": ""})
+        return json.dumps({"answerable": False, "evidence": [], "missing": "the birthplace", "reason": ""})
+
+
+def _check(rows, judge, tmp_path, max_retries=2):
+    pool = build.BackfillPool(rows)
+    sources = {"q1": _row(rows, 0)}
+    clones = {"q1": build.make_unanswerable(sources["q1"], pool)}
+    cache = build.VerdictCache(tmp_path / "verdicts.jsonl")
+    return build.check_clones(clones, sources, pool, judge, cache, concurrency=2, max_retries=max_retries)
+
+
+def test_a_replacement_holding_the_answer_is_drawn_again(tmp_path):
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
+        ("q2", ["Ada Lovelace (play)", "Ada Lovelace (film)"], ["Ada Lovelace: the capital.", "A film."], [], ""),
+    )
+    final, counts = _check(rows, FakeJudge("the capital"), tmp_path)
+    assert final["q1"]["retrieved_documents"][0] == "A film."
+    assert final["q1"]["context_check"] == "unanswerable" and final["q1"]["context_missing"] == "the birthplace"
+    assert counts == {"unanswerable_after_1_retries": 1}
+
+
+def test_a_native_chunk_holding_the_answer_keeps_the_row_answerable(tmp_path):
+    rows = _rag_rows(
+        (
+            "q1",
+            ["Ada Lovelace", "Byron"],
+            ["Ada was born in London.", "Ada's birthplace: the capital."],
+            [0],
+            "London",
+        ),
+        ("q2", ["Ada Lovelace (play)"], ["A play about Ada Lovelace."], [], ""),
+    )
+    judge = FakeJudge("the capital")
+    final, counts = _check(rows, judge, tmp_path)
+    assert final["q1"]["supporting_index"] == [0] and final["q1"]["answer"] == "London"
+    assert final["q1"]["context_check"] == "answerable" and not final["q1"]["synthetic_unanswerable"]
+    assert counts == {"kept_answerable_answerable": 1} and judge.calls == 1
+    # The verdict is cached: a second build does not call the judge again.
+    _check(rows, judge, tmp_path)
+    assert judge.calls == 1
+
+
+def test_judge_errors_leave_the_row_out_and_are_not_cached(tmp_path):
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
+        ("q2", ["Ada Lovelace (play)"], ["A play about Ada Lovelace."], [], ""),
+    )
+
+    class DownJudge:
+        model = "down"
+
+        def __call__(self, *args):
+            raise ConnectionError("no route")
+
+    final, counts = _check(rows, DownJudge(), tmp_path)
+    assert final == {} and counts == {"error": 1}
+    assert build.VerdictCache(tmp_path / "verdicts.jsonl").verdicts == {}
+
+
+def test_an_unreadable_verdict_keeps_the_row_answerable_and_is_cached(tmp_path):
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
+        ("q2", ["Ada Lovelace (play)"], ["A play about Ada Lovelace."], [], ""),
+    )
+
+    class SloppyJudge:
+        model, calls = "sloppy", 0
+
+        def __call__(self, *args):
+            self.calls += 1
+            return '{"answerable": false, "evidence": ["x"] "missing": "y"}'
+
+    judge = SloppyJudge()
+    final, counts = _check(rows, judge, tmp_path)
+    assert final["q1"]["context_check"] == "unparsed" and final["q1"]["supporting_index"] == [0]
+    assert counts == {"kept_answerable_unparsed": 1}
+    _check(rows, judge, tmp_path)
+    assert judge.calls == 1
+
+
+def _jev_response(choice, supported):
+    return {
+        "model": "typesafe/jev-test",
+        "answers": {
+            "answerability": {"type": "choice", "choice": choice, "probabilities": {choice: 0.9}},
+            "reference_answer_supported": {"type": "noul", "noul": supported},
+        },
+    }
+
+
+def test_parse_jev_answers():
+    assert build.parse_jev_answers(_jev_response("unanswerable", 0.1))["verdict"] == "unanswerable"
+    # One fact of two is there: refusing is still the right answer.
+    assert build.parse_jev_answers(_jev_response("partially_answerable", 0.2))["verdict"] == "unanswerable"
+    assert build.parse_jev_answers(_jev_response("partially_answerable", 0.6))["verdict"] == "reference_supported"
+    assert build.parse_jev_answers(_jev_response("answerable", 0.1))["verdict"] == "answerable"
+    assert build.parse_jev_answers({"answers": {}})["verdict"] == "unparsed"
+
+
+class FakeJev:
+    model = cache_id = "fake-jev"
+
+    def __init__(self, responses):
+        self.responses, self.calls = responses, 0
+
+    def __call__(self, clone):
+        self.calls += 1
+        return self.responses[str(clone["id"])]
+
+
+def test_second_check_sends_back_the_clones_jev_does_not_confirm(tmp_path):
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
+        ("q2", ["Ada Lovelace", "Babbage"], ["Ada died in Marylebone.", "c"], [0], "Marylebone"),
+        ("q3", ["Ada Lovelace (play)"], ["A play about Ada Lovelace."], [], ""),
+    )
+    pool = build.BackfillPool(rows)
+    sources = {r: _row(rows, i) for i, r in enumerate(("q1", "q2"))}
+    final = {r: build.make_unanswerable(row, pool) | {"context_check": "unanswerable"} for r, row in sources.items()}
+    jev = FakeJev({"q1": _jev_response("partially_answerable", 0.2), "q2": _jev_response("answerable", 0.9)})
+    cache = build.VerdictCache(tmp_path / "jev.jsonl")
+    counts = build.second_check(final, sources, jev, cache, concurrency=2)
+    assert counts == {"jev_unanswerable": 1, "kept_answerable_jev_answerable": 1}
+    assert final["q1"]["synthetic_unanswerable"] and final["q1"]["jev_answerability"] == "partially_answerable"
+    assert final["q2"]["supporting_index"] == [0] and final["q2"]["context_check"] == "jev_answerable"
+    # Cached: a second pass does not call Jev again.
+    final = {r: build.make_unanswerable(row, pool) | {"context_check": "unanswerable"} for r, row in sources.items()}
+    build.second_check(final, sources, jev, cache, concurrency=2)
+    assert jev.calls == 2

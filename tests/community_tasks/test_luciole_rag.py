@@ -352,7 +352,6 @@ def test_excerpt_is_verbatim(excerpt, expected):
 
 
 def test_context_numbers_chunks_in_presentation_order(monkeypatch):
-    monkeypatch.setattr(luciole_rag, "DROP_RATIO", 0.0)
     monkeypatch.setattr(luciole_rag, "SHUFFLE_CHUNKS", False)
     rows = _rag_rows(("q1", ["Byron", "Ada Lovelace"], ["b", "Ada was born in London."], [1], "London"))
     doc = luciole_rag.luciole_rag_prompt(_row(rows, 0))
@@ -415,79 +414,26 @@ def _rag_rows(*rows):
 
 
 def _row(columns, i):
-    return {key: values[i] for key, values in columns.items()} | {"query": "Where was Ada Lovelace born?"}
+    return {key: values[i] for key, values in columns.items()} | {
+        "query": "Where was Ada Lovelace born?",
+        "synthetic_unanswerable": False,
+    }
 
 
-@pytest.fixture
-def drop_all(monkeypatch):
-    monkeypatch.setattr(luciole_rag, "DROP_RATIO", 1.0)
+def test_rows_without_support_are_unanswerable(monkeypatch):
     monkeypatch.setattr(luciole_rag, "SHUFFLE_CHUNKS", False)
+    rows = _rag_rows(("q1", ["Byron", "Babbage"], ["b", "c"], [], ""))
+    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0) | {"synthetic_unanswerable": True})
+    assert doc.specific["is_unanswerable"] and doc.specific["drop_supports"]
+    assert doc.choices == [""] and doc.specific["supporting_chunk_ids"] == []
+    assert doc.specific["chunk_titles"] == ["Byron", "Babbage"]
 
 
-def test_dropped_supports_are_replaced_one_for_one(drop_all):
-    rows = _rag_rows(
-        ("q1", ["Ada Lovelace", "Byron", "Babbage"], ["Ada was born in London.", "b", "c"], [0], "London"),
-        ("q2", ["Ada Lovelace (play)", "Paris"], ["A play about Ada Lovelace's life.", "London is large."], [], ""),
-    )
-    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0), backfill_pool=luciole_rag.BackfillPool(rows))
-    # The chunk about the play shares the question's words; the one stating
-    # the answer is rejected.
-    assert doc.specific["chunk_titles"] == ["Ada Lovelace (play)", "Byron", "Babbage"]
-    assert "born in London" not in doc.specific["context"]
-    assert doc.specific["is_unanswerable"]
-
-
-def test_dropped_supports_are_removed_without_a_pool(drop_all):
-    rows = _rag_rows(("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"))
-    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0))
-    assert doc.specific["chunk_titles"] == ["Byron"]
-
-
-def test_replacement_takes_over_a_positional_label(drop_all):
-    rows = _rag_rows(
-        ("q1", ["Table 1", "Paragraph 1"], ["| gold |", "text"], [0], "5"),
-        ("q2", ["Paragraph 1", "Table 1"], ["other text", "| other table |"], [], ""),
-    )
-    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0), backfill_pool=luciole_rag.BackfillPool(rows))
-    assert doc.specific["chunk_titles"] == ["Table 1", "Paragraph 1"]
-    assert "| other table |" in doc.specific["context"]
-
-
-def test_backfill_skips_other_chunks_of_the_dropped_file(drop_all):
-    rows = _rag_rows(
-        ("q1", ["report.pdf", "other.pdf"], ["Ada was born in London.", "b"], [0], "London"),
-        (
-            "q2",
-            ["notes.pdf", "report.pdf [2]", "misc.pdf"],
-            ["x", "Ada Lovelace was born in the capital.", "Ada Lovelace's life was short."],
-            [],
-            "",
-        ),
-    )
-    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0), backfill_pool=luciole_rag.BackfillPool(rows))
-    assert "report.pdf [2]" not in doc.specific["chunk_titles"]
-    assert doc.specific["chunk_titles"] == ["misc.pdf", "other.pdf"]
-
-
-def test_dropped_rows_renumber_repeated_file_names(drop_all):
-    rows = _rag_rows(
-        (
-            "q1",
-            ["report.pdf", "report.pdf [2]", "notes.pdf", "report.pdf [3]"],
-            ["Ada was born in London.", "a", "b", "c"],
-            [0],
-            "London",
-        ),
-        ("q2", ["misc.pdf", "misc.pdf [2]"], ["x", "Ada Lovelace's life was short."], [], ""),
-    )
-    doc = luciole_rag.luciole_rag_prompt(_row(rows, 0), backfill_pool=luciole_rag.BackfillPool(rows))
-    # No numbered name without its predecessors: "misc.pdf [2]" arrives alone.
-    assert doc.specific["chunk_titles"] == ["misc.pdf", "report.pdf", "notes.pdf", "report.pdf [2]"]
-
-
-def test_title_hashes_are_not_repeat_numbers():
-    assert luciole_rag._base_title("Churchill est un féroce opposant [995327580172]").endswith("[995327580172]")
-    assert luciole_rag._base_title("report.pdf [12]") == "report.pdf"
+def test_source_rows_are_refused():
+    row = _row(_rag_rows(("q1", ["Byron"], ["b"], [0], "b")), 0)
+    del row["synthetic_unanswerable"]
+    with pytest.raises(ValueError, match="build_luciole_rag_eval"):
+        luciole_rag.luciole_rag_prompt(row)
 
 
 def test_every_subset_has_a_source():
@@ -547,24 +493,3 @@ def test_generic_variants_have_no_refusal_format_metrics():
     generic_rag_metric = tasks["luciole_rag:tatqa_generic"].metrics[0]
     computed = generic_rag_metric.sample_level_fn.compute(response, doc)
     assert set(computed) == set(as_list(generic_rag_metric.metric_name))
-
-
-def test_backfill_pool_falls_back_to_data_dir(monkeypatch):
-    # A local copy laid out in folders has no configs: lighteval then loads it
-    # with data_dir, and the backfill pool must read it the same way.
-    calls = []
-
-    def fake_load_dataset(path, name=None, *, data_dir=None, revision=None, split=None):
-        calls.append((name, data_dir))
-        if name is not None:
-            raise ValueError(f"no config {name}")
-        return {"id": [], "titles": [], "retrieved_documents": [], "supporting_index": []}
-
-    monkeypatch.setattr(luciole_rag, "load_dataset", fake_load_dataset)
-    monkeypatch.setattr(luciole_rag, "HF_REPO", "/local/copy")
-    luciole_rag._backfill_pool.cache_clear()
-    try:
-        assert isinstance(luciole_rag._backfill_pool("tatqa"), luciole_rag.BackfillPool)
-    finally:
-        luciole_rag._backfill_pool.cache_clear()
-    assert calls == [("tatqa", None), (None, "tatqa")]

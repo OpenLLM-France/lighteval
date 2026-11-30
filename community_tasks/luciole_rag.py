@@ -38,7 +38,7 @@ Row schema (one per example)
 Tasks
 -----
 One ``luciole_rag:<subset>`` task per subset (``hotpotqa``,
-``hotpot_native_french``, ``tatqa``, ``newsquadfr``, ``openrag_bench``).
+``hotpot_native_french``, ``tatqa``, ``openrag_bench``).
 ``openrag_bench`` is the ``reranked_gold`` split of OpenRAG Bench, read from
 the private ``luciole`` config of ``OpenLLM-France/OpenRAG-Bench`` (needs a
 Hugging Face token with access to the organization); its 83 natural
@@ -47,16 +47,20 @@ unanswerables come on top of the synthetic ones. Each subset also has a
 the documents do not allow an answer and to invite the user to rephrase,
 instead of imposing an exact refusal phrase; it measures the decision to
 refuse apart from obeying the phrase, so it has no ``refusal_format_*``
-metrics and measures refusals only with the judge. A deterministic md5-based
-partition on the row id drops the supporting chunks on a fraction of the
-answerable rows, turning them into synthetic unanswerables. Each dropped chunk
-is replaced by a non-supporting chunk of another row of the same split,
-related to the question and of similar length, so that neither the chunk count
-nor the context length gives the synthetic unanswerables away. The fraction is
-set by ``LUCIOLE_RAG_DROP_RATIO`` (default 0.5). With ratio 0.0 the run is
-pure answerable; with 1.0 it is pure unanswerable. One run fills both the
-answer/citation metrics (on kept rows) and the refusal metrics (on dropped
-rows).
+metrics and measures refusals only with the judge.
+
+Synthetic unanswerables come with the dataset: about half of the answerable
+rows of each split were turned into unanswerables by
+``community_tasks/build_luciole_rag_eval.py``, which removes their supporting
+chunks, replaces each one by a non-supporting chunk of another row of the
+same split, related to the question and of similar length (so that neither
+the chunk count nor the context length gives the clone away), then has two
+judges of different kinds (an LLM context judge, then Jev) confirm that the
+documents left do not answer the question. A clone that fails either check
+stays in the split as its answerable original.
+Such rows have an empty ``supporting_index`` and ``synthetic_unanswerable``
+set; the task reads every row as it is. One run fills both the answer/citation
+metrics (on answerable rows) and the refusal metrics (on unanswerable rows).
 
 Prompt
 ------
@@ -112,8 +116,11 @@ Version 2 changes, compared with version 1:
 
 - prompt: the layout of the training data, with English rules, the chunks as
   numbered XML documents and citations by document number (``<ref id="N">``);
-- synthetic unanswerables: each dropped supporting chunk is replaced by a
-  related non-supporting chunk of another row, instead of only being removed;
+- synthetic unanswerables: built once and published with the dataset instead
+  of at evaluation time; each removed supporting chunk is replaced by a
+  related non-supporting chunk of another row, instead of only being removed,
+  and two judges confirm each clone (``LUCIOLE_RAG_DROP_RATIO`` is
+  gone);
 - answer matching: markup removed (the text of ``<ref>`` excerpts is kept),
   whole words only, and numeric golds compared by value regardless of sign and
   of a scale word following the number;
@@ -125,22 +132,19 @@ Version 2 changes, compared with version 1:
   judge grades the final answer rather than a reasoning trace, a refusal scores
   1 whatever score the judge gives, and a non-integer score drops the row;
 - subsets: ``hotpot_native_french`` and ``openrag_bench`` added,
-  ``hotpotqa_fr``, ``piaf`` and ``squad2_fr_pragnakalp`` removed, every
-  dataset pinned to a commit; ``<subset>_generic`` variants added.
+  ``hotpotqa_fr``, ``piaf``, ``squad2_fr_pragnakalp`` and ``newsquadfr``
+  removed, every dataset pinned to a commit; ``<subset>_generic`` variants
+  added.
 
 Scores are not directly comparable across versions; rerun both models under
 the same protocol/settings.
-Generation budget, drop ratio, judge model/backend and reasoning stripping
+Generation budget, judge model/backend and reasoning stripping
 must also be held fixed when comparing runs.
 
 Settings
 --------
 Read from the environment when the module is imported, except the row count:
 
-- ``LUCIOLE_RAG_DROP_RATIO`` (default 0.5): fraction of the answerable rows
-  turned into synthetic unanswerables. It is not the share of unanswerables:
-  the md5 partition only approximates it, and native unanswerables come on
-  top (see the table below).
 - ``LUCIOLE_RAG_GENERATION_SIZE`` (default 2048): max new tokens per response.
   With lighteval's two-phase thinking generation it bounds the answer only,
   the reasoning trace having its own ``thinking_budget``.
@@ -148,32 +152,38 @@ Read from the environment when the module is imported, except the row count:
   of the chunk order.
 - ``LUCIOLE_RAG_STRIP_REASONING`` (default 1): strip ``<think>`` traces
   before scoring.
-- ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset but
-  ``openrag_bench`` from this repo, unpinned.
+- ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset from this repo
+  or directory (the builder's ``--output``), unpinned.
 - ``LUCIOLE_RAG_USE_JUDGE`` (default 0) and the judge variables: see Judge.
   The ``<subset>_generic`` variants have no refusal metric without it, and
   warn so.
 - Row count: lighteval's ``--max-samples N``. lighteval shuffles the rows
   with seed 42 and keeps the first N, so a given N always picks the same rows.
 
-Not configurable: ``BACKFILL_CANDIDATES`` (16) and the fuzzy-EM threshold
-(0.80).
+Not configurable: the fuzzy-EM threshold (0.80). The share and construction
+of the synthetic unanswerables are fixed by the dataset revision; see the
+builder's ``manifest.json``.
 
 Size of the evaluation split of each subset, and share of unanswerable rows
-(native + synthetic) at the default drop ratio, over the whole split and over
+(native + synthetic), over the whole split and over
 the rows ``--max-samples 1000`` keeps::
 
     subset                rows   unanswerable, all rows    first 1000 rows
-    hotpotqa              7405   49.7% (0 + 3680)          49.8% (0 + 498)
-    hotpot_native_french   529   49.0% (0 + 259)           all rows
-    tatqa                 1663   48.9% (0 + 814)           48.1% (0 + 481)
-    newsquadfr             415   49.2% (0 + 204)           all rows
-    openrag_bench          497   60.4% (83 + 217)          all rows
+    hotpotqa              7405   40.7% (0 + 3011)          40.6% (0 + 406)
+    hotpot_native_french   529   48.4% (0 + 256)           all rows
+    tatqa                 1663   30.9% (0 + 514)           28.7% (0 + 287)
+    openrag_bench          497   50.9% (83 + 170)          all rows
+
+The builder picked half of the answerable rows; its two checks then sent back
+18% of the hotpotqa clones, 37% of tatqa's (TAT-QA questions do not name the
+company, so another table of the same report or a table of another report
+often answers them), 22% of openrag_bench's and 1% of hotpot_native_french's.
 
 Baselines move with that share: a model that always refuses gets a
 ``refusal_format_precision`` equal to it, and an F1 of
-``refusal_format_compliance`` and ``refusal_format_precision`` of about 0.75
-on ``openrag_bench`` against 0.65-0.66 on the other subsets.
+``refusal_format_compliance`` and ``refusal_format_precision`` of
+``2s / (1 + s)`` for a share ``s``: 0.67 on ``openrag_bench``, 0.65 on
+``hotpot_native_french``, 0.58 on ``hotpotqa`` and 0.47 on ``tatqa``.
 
 The Luciole post-training evaluations on Jean Zay (Luciole-Training
 ``auto_eval.py``, ``rag2`` task file) run with ``--max-samples 1000`` and set
@@ -216,19 +226,14 @@ remote backend and ``HF_HUB_OFFLINE`` set, and logs an error when more than
 20% of a batch's verdicts are unreadable.
 """
 
-import collections
 import functools
-import hashlib
-import itertools
 import json
 import logging
-import math
 import os
 import random
 import re
 
 import numpy as np
-from datasets import load_dataset
 
 from lighteval.metrics.metrics_sample import JudgeLLM, SampleLevelComputation
 from lighteval.metrics.utils.metric_utils import SampleLevelMetricGrouping
@@ -807,25 +812,10 @@ def build_context(titles: list[str], documents: list[str]) -> str:
 # ── prompt function ────────────────────────────────────────────────
 
 
-# Fraction of answerable rows to convert into synthetic unanswerables, set
-# from the environment at import time. 0.0 = keep all supports, 1.0 = drop
-# them all. The partition is deterministic per-id (md5-based) so reruns at
-# the same ratio yield identical samples.
-DROP_RATIO = float(os.getenv("LUCIOLE_RAG_DROP_RATIO", "0.5"))
-
-# Present the kept chunks in a shuffled order to remove position bias (so the
-# gold chunks aren't always at a fixed slot). The shuffle is deterministic
-# per-id, so reruns yield identical orderings. Disable with
-# LUCIOLE_RAG_SHUFFLE_CHUNKS=0.
+# Deterministic per-row chunk shuffle (seeded by row id), set from the
+# environment at import time. Removes position bias: supporting chunks are
+# not always first.
 SHUFFLE_CHUNKS = os.getenv("LUCIOLE_RAG_SHUFFLE_CHUNKS", "1").strip().lower() in ("1", "true", "yes", "on")
-
-
-def _hash_unit(key: str) -> float:
-    """Stable [0, 1) bucket per row id. Deterministic across runs and processes
-    (uses md5 of the id rather than Python's randomised ``hash()``).
-    """
-    digest = hashlib.md5(key.encode("utf-8")).hexdigest()
-    return int(digest[:8], 16) / 0x100000000
 
 
 def _shuffle_deterministic(items: list, seed_key: str) -> list:
@@ -839,218 +829,46 @@ def _shuffle_deterministic(items: list, seed_key: str) -> list:
     return shuffled
 
 
-# Dropping the supporting chunks without replacing them made the synthetic
-# unanswerables shorter than the answerable rows: the chunk count alone told
-# them apart on 99.8% of hotpotqa rows (8 chunks vs 10) and on every
-# newsquadfr row, without reading a word. Each dropped chunk is therefore
-# replaced by a non-supporting chunk of another row of the same split. A random
-# one would be off topic where the native distractors were retrieved for the
-# question (on hotpotqa, the chunk sharing the fewest words with the question
-# then gave the row away 94% of the time), so the replacement is drawn from the
-# BACKFILL_CANDIDATES eligible chunks closest to the question, and among those
-# the one closest in length to the dropped chunk wins, so the context length
-# does not give the row away either.
-BACKFILL_CANDIDATES = 16
+def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "strict") -> Doc:
+    """Convert one row into a lighteval Doc.
 
-# TAT-QA titles are positional labels, not names: a replacement takes over the
-# label of the chunk it replaces and must be of the same kind, so the row keeps
-# its number of tables and an unbroken numbering.
-_LABEL_TITLE_RE = re.compile(r"(Table|Paragraph) \d+")
-
-_WORD_RE = re.compile(r"\w{3,}")
-
-
-# convert_openrag_to_luciole suffixes a file name repeated within a row
-# ("report.pdf [2]"): chunks of one file share the name without the suffix.
-# Short numbers only: newsquadfr titles end in a 12-character hash, sometimes
-# all digits ("... [995327580172]").
-_TITLE_REPEAT_RE = re.compile(r" \[\d{1,3}\]\Z")
-
-
-def _base_title(title: str) -> str:
-    return _TITLE_REPEAT_RE.sub("", title)
-
-
-def _renumber_titles(titles: list[str]) -> list[str]:
-    """Number repeated file names again, as the converter does: the first
-    occurrence keeps the bare name, later ones get " [2]", " [3]"... Without
-    it, a dropped "report.pdf" leaves "report.pdf [2]" alone and a backfilled
-    "other.pdf [3]" arrives without its siblings, a gap that only synthetic
-    unanswerables show.
-    """
-    seen: collections.Counter[str] = collections.Counter()
-    renumbered = []
-    for title in titles:
-        base = _base_title(title)
-        seen[base] += 1
-        renumbered.append(base if seen[base] == 1 else f"{base} [{seen[base]}]")
-    return renumbered
-
-
-def _title_kind(title: str) -> str | None:
-    match = _LABEL_TITLE_RE.fullmatch(title)
-    return match.group(1) if match else None
-
-
-def _words(text: str) -> set[str]:
-    return {w.lower() for w in _WORD_RE.findall(text)}
-
-
-class BackfillPool:
-    """Non-supporting chunks of a split, indexed by word to rank them against a
-    question. ``rows`` are columns (a ``datasets.Dataset`` or a dict of lists).
-    """
-
-    # Words found in more chunks than this share say nothing about the topic.
-    MAX_DOCUMENT_FREQUENCY = 0.02
-
-    def __init__(self, rows):
-        self.chunks: list[tuple[str, str, str]] = []
-        postings: dict[str, list[int]] = collections.defaultdict(list)
-        for row_id, titles, documents, support in zip(
-            rows["id"], rows["titles"], rows["retrieved_documents"], rows["supporting_index"]
-        ):
-            support_set = {int(i) for i in support or []}
-            for i, (title, document) in enumerate(zip(titles, documents)):
-                if i in support_set:
-                    continue
-                for word in _words(f"{title} {document}"):
-                    postings[word].append(len(self.chunks))
-                self.chunks.append((str(row_id), str(title), str(document)))
-        cap = max(1, int(self.MAX_DOCUMENT_FREQUENCY * len(self.chunks)))
-        self._postings = {word: ids for word, ids in postings.items() if len(ids) <= cap}
-
-    def related(self, query: str) -> list[int]:
-        """Indices of the chunks sharing a word with ``query``, by decreasing
-        idf-weighted overlap.
-        """
-        scores: dict[int, float] = collections.defaultdict(float)
-        for word in _words(query):
-            ids = self._postings.get(word, [])
-            for i in ids:
-                scores[i] += math.log(len(self.chunks) / len(ids))
-        return sorted(scores, key=lambda i: (-scores[i], i))
-
-
-def _select_backfill(
-    title: str,
-    document: str,
-    *,
-    row_id: str,
-    query: str,
-    present_titles: set[str],
-    present_documents: set[str],
-    answer: str,
-    language: str,
-    pool: BackfillPool,
-    rng: random.Random,
-) -> tuple[str, str] | None:
-    """Replacement ``(title, document)`` for a dropped supporting chunk, or
-    None when the pool holds no eligible chunk. Chunks unrelated to the query
-    are drawn at random once the related ones run out.
-    """
-    kind = _title_kind(title)
-    random_draws = (rng.randrange(len(pool.chunks)) for _ in range(BACKFILL_CANDIDATES * 50))
-    eligible = []
-    for i in itertools.chain(pool.related(query), random_draws):
-        if len(eligible) == BACKFILL_CANDIDATES:
-            break
-        source_id, candidate_title, candidate = pool.chunks[i]
-        if source_id == row_id or candidate in present_documents or _title_kind(candidate_title) != kind:
-            continue
-        if kind is None and _base_title(candidate_title) in present_titles:
-            continue
-        # A chunk stating the answer would make the row answerable again.
-        if answer and compute_answer_em(candidate, answer, language=language):
-            continue
-        eligible.append((title if kind else candidate_title, candidate))
-    if not eligible:
-        return None
-    return min(eligible, key=lambda chunk: abs(len(chunk[1]) - len(document)))
-
-
-def luciole_rag_prompt(
-    line, task_name: str | None = None, backfill_pool: BackfillPool | None = None, refusal_rule: str = "strict"
-) -> Doc:
-    """Convert one prompt-agnostic row into a lighteval Doc.
-
-    A deterministic md5-based bucket on the row id decides whether to drop
-    the supporting chunks (``bucket < DROP_RATIO``). The decision is
-    independent of task name and stable across runs at the same ratio.
-    Dropped chunks are replaced one-for-one from ``backfill_pool`` (see
-    ``_select_backfill``); without a pool they are only removed.
-
-    When ``SHUFFLE_CHUNKS`` is set, the kept chunks are presented in a
-    per-id deterministic shuffled order to remove position bias.
+    A row without supporting chunks is unanswerable, natively or as a synthetic
+    clone built by ``build_luciole_rag_eval.py`` (``synthetic_unanswerable``).
+    When ``SHUFFLE_CHUNKS`` is set, the chunks are presented in a per-id
+    deterministic shuffled order to remove position bias.
     """
     query = line["query"]
-    retrieved = list(line.get("retrieved_documents") or [])
-    titles = list(line.get("titles") or [])
+    retrieved = [str(d) for d in line.get("retrieved_documents") or []]
+    titles = [str(t) for t in line.get("titles") or []]
     supporting_index = [int(i) for i in (line.get("supporting_index") or [])]
     answer = (line.get("answer") or "").strip()
     row_id = line.get("id", "")
 
+    if "synthetic_unanswerable" not in line:
+        raise ValueError(
+            f"luciole_rag_prompt: row {row_id!r} has no synthetic_unanswerable column: read the "
+            "output of community_tasks/build_luciole_rag_eval.py (LUCIOLE_RAG_HF_REPO), not the source rows"
+        )
     if len(retrieved) != len(titles):
         raise ValueError(
             f"luciole_rag_prompt: retrieved_documents/titles length mismatch "
             f"({len(retrieved)} vs {len(titles)}) for id={row_id!r}"
         )
 
-    drop_supports = _hash_unit(str(row_id)) < DROP_RATIO
     support_set = {i for i in supporting_index if 0 <= i < len(titles)}
     language = detect_language(query)
-    titles = [str(t) for t in titles]
-    retrieved = [str(d) for d in retrieved]
-
-    if drop_supports:
-        kept = [i for i in range(len(retrieved)) if i not in support_set]
-        if backfill_pool is not None and backfill_pool.chunks:
-            rng = random.Random(f"backfill:{row_id}")
-            present_titles, present_documents = {_base_title(t) for t in titles}, set(retrieved)
-            for i in sorted(support_set):
-                replacement = _select_backfill(
-                    titles[i],
-                    retrieved[i],
-                    row_id=str(row_id),
-                    query=query,
-                    present_titles=present_titles,
-                    present_documents=present_documents,
-                    answer=answer,
-                    language=language,
-                    pool=backfill_pool,
-                    rng=rng,
-                )
-                if replacement is None:
-                    continue
-                titles[i], retrieved[i] = replacement
-                present_titles.add(_base_title(titles[i]))
-                present_documents.add(retrieved[i])
-                kept.append(i)
-            kept.sort()
-        for i, title in zip(kept, _renumber_titles([titles[i] for i in kept])):
-            titles[i] = title
-    else:
-        kept = list(range(len(retrieved)))
-
+    kept = list(range(len(retrieved)))
     if SHUFFLE_CHUNKS:
         kept = _shuffle_deterministic(kept, str(row_id))
 
     kept_titles = [titles[i] for i in kept]
     kept_documents = [retrieved[i] for i in kept]
-
-    if drop_supports:
-        effective_gold_titles: list[str] = []
-        gold_chunk_ids: list[int] = []
-        is_unanswerable = True
-        reference_answer = ""
-    else:
-        effective_gold_titles = [titles[i] for i in support_set]
-        gold_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in support_set)
-        is_unanswerable = len(support_set) == 0
-        reference_answer = answer
+    is_unanswerable = not support_set
+    gold_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in support_set)
 
     context = build_context(kept_titles, kept_documents)
     system_content = build_system_prompt(context, language, refusal_rule)
+    reference_answer = "" if is_unanswerable else answer
 
     return Doc(
         task_name=task_name or "",
@@ -1062,14 +880,14 @@ def luciole_rag_prompt(
             "context": context,
             "chunk_titles": kept_titles,
             "chunk_documents": kept_documents,
-            "supporting_facts_titles": effective_gold_titles,
+            "supporting_facts_titles": [titles[i] for i in sorted(support_set)],
             "supporting_chunk_ids": gold_chunk_ids,
             "is_unanswerable": is_unanswerable,
             "reference_answer": reference_answer,
             "instruction_as_system": True,
             "row_id": row_id,
             "language": language,
-            "drop_supports": drop_supports,
+            "drop_supports": bool(line["synthetic_unanswerable"]),
         },
     )
 
@@ -1624,25 +1442,23 @@ _ORG_REVISION = "d14e8a535a963a2910f5ca59b23845924a1b4734"
 _PERSONAL_REVISION = "5c051d70aee38aceb590404dd85bfffc986d9d17"
 # Where each subset is published: (repo, config, revision). The subsets in
 # Luciole_RAG_unformatted are byte-identical copies of the personal repo's.
-# hotpot_native_french is not published there, and newsquadfr (CC BY-NC-SA)
-# cannot join that repo's CC BY-SA license. openrag_bench mixes licenses, some non-commercial, so it
+# hotpot_native_french is not published there. openrag_bench mixes licenses, some non-commercial, so it
 # lives in the private OpenRAG-Bench repo, pinned to the commit that added it.
-# LUCIOLE_RAG_HF_REPO (below) reads the other subsets unpinned.
+# These are the source rows build_luciole_rag_eval.py reads; until its output is
+# published, the task reads a local build through LUCIOLE_RAG_HF_REPO.
 DATASET_SOURCES = {
     "hotpotqa": (_ORG_REPO, "hotpotqa", _ORG_REVISION),
     "hotpot_native_french": (_PERSONAL_REPO, "hotpot_native_french", _PERSONAL_REVISION),
     "tatqa": (_ORG_REPO, "tatqa", _ORG_REVISION),
-    "newsquadfr": (_PERSONAL_REPO, "newsquadfr", _PERSONAL_REVISION),
     "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "1ac3766a9f916cff04e4c739c070d06cb6b1e1eb"),
 }
-# Reads every subset but openrag_bench from one repo instead, e.g. a local copy.
+# Reads every subset from one repo instead, unpinned, e.g. a local build.
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
 
 DATASET_SUBSETS = [
     "hotpotqa",
     "hotpot_native_french",
     "tatqa",
-    "newsquadfr",
     "openrag_bench",
 ]
 
@@ -1652,7 +1468,6 @@ DATASET_EVAL_SPLITS = {
     "hotpotqa": "validation",
     "hotpot_native_french": "test",
     "tatqa": "test",
-    "newsquadfr": "test",
     "openrag_bench": "test",
 }
 
@@ -1660,7 +1475,6 @@ DATASET_AVAIL_SPLITS = {
     "hotpotqa": ["train", "validation"],
     "hotpot_native_french": ["test"],
     "tatqa": ["train", "validation", "test"],
-    "newsquadfr": ["train", "validation", "test"],
     "openrag_bench": ["test"],
 }
 
@@ -1689,26 +1503,9 @@ GENERATION_SIZE = int(os.getenv("LUCIOLE_RAG_GENERATION_SIZE", "2048"))
 
 def _dataset_source(subset: str) -> tuple[str, str, str | None]:
     repo, config, revision = DATASET_SOURCES[subset]
-    if HF_REPO and subset != "openrag_bench":
-        repo, revision = HF_REPO, None
+    if HF_REPO:
+        repo, config, revision = HF_REPO, subset, None
     return repo, config, revision
-
-
-@functools.cache
-def _backfill_pool(subset: str) -> BackfillPool:
-    """Non-supporting chunks of the subset's evaluation split. The prompt
-    function only sees one row, so the split is read again (from the cache
-    lighteval just filled).
-    """
-    repo, config, revision = _dataset_source(subset)
-    split = DATASET_EVAL_SPLITS.get(subset, "test")
-    try:
-        rows = load_dataset(repo, config, revision=revision, split=split)
-    except ValueError:
-        # Same fallback as lighteval's loader, for a copy laid out in folders
-        # rather than configs (LUCIOLE_RAG_HF_REPO pointing at a local copy).
-        rows = load_dataset(repo, data_dir=config, revision=revision, split=split)
-    return BackfillPool(rows)
 
 
 @functools.cache
@@ -1723,8 +1520,7 @@ def _subset_prompt(subset: str, refusal_rule: str = "strict"):
     def prompt(line, task_name: str | None = None) -> Doc:
         if refusal_rule == "generic" and not _USE_JUDGE:
             _warn_generic_without_judge()
-        pool = _backfill_pool(subset) if DROP_RATIO > 0 else None
-        return luciole_rag_prompt(line, task_name, backfill_pool=pool, refusal_rule=refusal_rule)
+        return luciole_rag_prompt(line, task_name, refusal_rule=refusal_rule)
 
     return prompt
 
