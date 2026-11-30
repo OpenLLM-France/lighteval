@@ -1700,14 +1700,14 @@ _PERSONAL_REVISION = "5c051d70aee38aceb590404dd85bfffc986d9d17"
 # Luciole_RAG_unformatted are byte-identical copies of the personal repo's.
 # hotpot_native_french is not published there, and newsquadfr (CC BY-NC-SA)
 # cannot join that repo's CC BY-SA license. openrag_bench mixes licenses, some non-commercial, so it
-# lives in the private OpenRAG-Bench repo, pinned to the commit that added it.
+# lives in the private OpenRAG-Bench repo, pinned to the commit that added required_index.
 # LUCIOLE_RAG_HF_REPO (below) reads the other subsets unpinned.
 DATASET_SOURCES = {
     "hotpotqa": (_ORG_REPO, "hotpotqa", _ORG_REVISION),
     "hotpot_native_french": (_PERSONAL_REPO, "hotpot_native_french", _PERSONAL_REVISION),
     "tatqa": (_ORG_REPO, "tatqa", _ORG_REVISION),
     "newsquadfr": (_PERSONAL_REPO, "newsquadfr", _PERSONAL_REVISION),
-    "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "1ac3766a9f916cff04e4c739c070d06cb6b1e1eb"),
+    "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "cc59ec2478ea051eb519b2d73cb30706ad3be11f"),
 }
 # Reads every subset but openrag_bench from one repo instead, e.g. a local copy.
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
