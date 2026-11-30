@@ -155,6 +155,29 @@ def test_factual_parser_scores(verdict, expected):
     assert luciole_rag.parse_factual_judge_response(verdict) == expected
 
 
+def test_refusal_judge_counts_empty_outputs_and_reports_coverage():
+    judge = luciole_rag.LucioleRagRefusalJudge(judge_model_name="judge", judge_backend="litellm")
+    asked = []
+
+    def batch(questions, answers, **kwargs):
+        asked.extend(answers)
+        return [{"I decline.": True, "garbled": None}[a] for a in answers], [], []
+
+    judge.judge = SimpleNamespace(evaluate_answer_batch=batch)
+    docs = [SimpleNamespace(query="q", specific={"is_unanswerable": u}) for u in (True, True, True, False)]
+    texts = ["I decline.", "<think>cut by the budget", "garbled", "Paris."]
+    responses = [SimpleNamespace(final_text=[t]) for t in texts]
+    results = judge.compute(responses, docs)
+    assert asked == ["I decline.", "garbled"]
+    assert [r["refusal_judge_recall"] for r in results] == [1.0, 0.0, None, None]
+    assert [r["refusal_judge_coverage"] for r in results] == [1.0, 1.0, 0.0, None]
+
+
+def test_factual_judge_thresholds_are_named_by_their_bound():
+    names = luciole_rag.luciole_rag_factual_judge.metric_name
+    assert "factual_judge_accuracy_ge_4" in names and not any("gt_" in n for n in names)
+
+
 def test_factual_parser_drops_a_verdict_with_neither_score_nor_flag():
     assert luciole_rag.parse_factual_judge_response('{"justification": "?"}') is None
 
@@ -180,6 +203,13 @@ def test_local_judges_get_room_to_reason(monkeypatch, backend, thinking, expecte
 @pytest.mark.parametrize(("excerpt", "expected"), [(".", False), ("the", False), (" … ", False), ("89", True)])
 def test_empty_excerpts_are_not_verbatim(excerpt, expected):
     assert luciole_rag.excerpt_is_verbatim(excerpt, "In 2019 the margin was 89. The rest … followed.") is expected
+
+
+@pytest.mark.parametrize(
+    ("excerpt", "expected"), [("Alpha … The Beta", True), ("The Beta … Alpha", False), ("Alpha … Alpha", False)]
+)
+def test_elided_pieces_must_keep_their_order(excerpt, expected):
+    assert luciole_rag.excerpt_is_verbatim(excerpt, "Alpha appeared before The Beta.") is expected
 
 
 def test_curly_double_quotes_count_as_verbatim():
@@ -436,6 +466,34 @@ def test_source_rows_are_refused():
         luciole_rag.luciole_rag_prompt(row)
 
 
+@pytest.mark.parametrize(
+    ("cited", "required", "expected"),
+    [
+        ([2], [2], (1.0, 1.0, 1.0)),  # the generating chunk alone is enough
+        ([4], [2], (1.0, 1.0, 1.0)),  # an alternative stands in for it
+        ([2], None, (1.0, 0.25, 0.4)),  # without required, every chunk counts
+        ([2, 9], [2, 7], (0.5, 0.5, 0.5)),  # two required, one cited
+    ],
+)
+def test_citation_recall_over_a_sufficient_set(cited, required, expected):
+    assert luciole_rag.evaluate_citations(cited, [2, 4, 6, 7], required=required) == pytest.approx(expected)
+
+
+def test_required_index_flows_to_the_doc(monkeypatch):
+    monkeypatch.setattr(luciole_rag, "SHUFFLE_CHUNKS", False)
+    row = {
+        "id": "q",
+        "query": "q?",
+        "titles": ["a", "b", "c"],
+        "retrieved_documents": ["x", "y", "z"],
+        "synthetic_unanswerable": False,
+    }
+    doc = luciole_rag.luciole_rag_prompt(row | {"supporting_index": [0, 2], "required_index": [2], "answer": "z"})
+    assert (doc.specific["supporting_chunk_ids"], doc.specific["required_chunk_ids"]) == ([1, 3], [3])
+    doc = luciole_rag.luciole_rag_prompt(row | {"supporting_index": [0, 2], "answer": "z"})
+    assert doc.specific["required_chunk_ids"] == [1, 3]
+
+
 def test_every_subset_has_a_source():
     assert set(luciole_rag.DATASET_SUBSETS) == set(luciole_rag.DATASET_SOURCES) == set(luciole_rag.SOURCE_DATASETS)
     tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
@@ -470,6 +528,7 @@ def test_convert_openrag_row():
         "retrieved_documents": ["a", "b", "c", "d"],
         "titles": ["report.pdf", "report.pdf [2]", "other.pdf", "report.pdf [3]"],
         "supporting_index": [1, 2],
+        "required_index": [1],
         "answer": "5",
     }
     unanswerable = convert_row({**row, "answerable": False, "contexts": [chunk("a", "x.pdf", "distractor")]})

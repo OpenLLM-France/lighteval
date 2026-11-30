@@ -61,6 +61,7 @@ SOURCE_REPO = "OpenLLM-France/OpenRAG-Bench"
 # drops the supporting chunks to build synthetic unanswerables, and an evidence
 # chunk left behind would keep the question answerable.
 SUPPORTING_ROLES = {"gold", "gold_alternative", "gold_equivalent"}
+REQUIRED_ROLE = "gold"
 
 
 def disambiguated_titles(filenames: list[str]) -> list[str]:
@@ -85,6 +86,9 @@ def convert_row(row: dict) -> dict:
     retrieved = [str(c["text"]) for c in contexts]
     titles = disambiguated_titles([str(c.get("filename") or "") for c in contexts])
     supporting = [i for i, c in enumerate(contexts) if c.get("role") in SUPPORTING_ROLES]
+    # The chunks the question was generated from; the other supporting roles
+    # are alternative evidence that can stand in for them.
+    required = [i for i, c in enumerate(contexts) if c.get("role") == REQUIRED_ROLE]
     # The task reads a row as unanswerable from its supporting chunks, not from
     # the answerable flag. An answerable row whose evidence was not retrieved
     # (possible in the "reranked" split) is rightly unanswerable from its
@@ -99,6 +103,7 @@ def convert_row(row: dict) -> dict:
         "retrieved_documents": retrieved,
         "titles": titles,
         "supporting_index": supporting,
+        "required_index": required,
         "answer": (row["answer"] if row["answerable"] else ""),
     }
 

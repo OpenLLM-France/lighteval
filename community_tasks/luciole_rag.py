@@ -34,6 +34,10 @@ Row schema (one per example)
 - ``supporting_index``: list[int], zero-based indices of gold/supporting chunks
 - ``answer``: expected answer (empty when ``supporting_index`` is empty,
   marking the row as unanswerable)
+- ``required_index`` (optional): the supporting chunks a complete answer must
+  cite. Without it every supporting chunk is required. OpenRAG Bench sets it to
+  the chunks its question was generated from; its other supporting chunks are
+  alternative evidence, which can stand in for a required one.
 
 Tasks
 -----
@@ -88,7 +92,9 @@ response match a known refusal wording?", not "did the model refuse?". A model
 refusing in wording the patterns do not cover scores 0 there.
 ``refusal_judge_recall`` answers the behavioural question and needs the judge;
 on Luciole-1B the two differ by ~30 points, so a low pattern score means
-"off-pattern", not "does not refuse".
+"off-pattern", not "does not refuse". An empty output counts as no refusal in
+both. Read ``refusal_judge_recall`` with ``refusal_judge_coverage``, the share
+of unanswerable rows whose verdict could be read.
 
 Citation metrics
 ----------------
@@ -134,6 +140,8 @@ Version 2 changes, compared with version 1:
   refusal (the factual judge reads a missing one as no refusal), the factual
   judge grades the final answer rather than a reasoning trace, a refusal scores
   1 whatever score the judge gives, and a non-integer score drops the row;
+  ``factual_judge_accuracy_gt_4`` is renamed ``factual_judge_accuracy_ge_4``,
+  the threshold it always applied (scores 4 and 5);
 - subsets: ``hotpot_native_french`` and ``openrag_bench`` added,
   ``hotpotqa_fr``, ``piaf``, ``squad2_fr_pragnakalp`` and ``newsquadfr``
   removed, all read from ``OpenLLM-France/Luciole_RAG_bench`` pinned to a
@@ -240,6 +248,7 @@ import re
 import numpy as np
 
 from lighteval.metrics.metrics_sample import JudgeLLM, SampleLevelComputation
+from lighteval.metrics.utils.llm_as_judge import JudgeLM
 from lighteval.metrics.utils.metric_utils import SampleLevelMetricGrouping
 from lighteval.metrics.utils.stderr import mean_stderr
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
@@ -391,7 +400,8 @@ def _normalize_quote(text: str) -> str:
 
 def excerpt_is_verbatim(excerpt: str | None, chunk: str) -> bool:
     """Whether ``excerpt`` is copied from ``chunk``, ignoring case, spacing,
-    surrounding quotes and ``...`` elisions.
+    surrounding quotes and ``...`` elisions. The pieces around an elision must
+    appear in the chunk in the order quoted.
     """
     if excerpt is None:
         return False
@@ -402,29 +412,43 @@ def excerpt_is_verbatim(excerpt: str | None, chunk: str) -> bool:
     pieces = [_normalize_quote(p.strip(_EDGE_QUOTES)) for p in _ELISION_RE.split(excerpt)]
     pieces = [p for p in pieces if p]
     source = _normalize_quote(chunk)
-    return bool(pieces) and all(p in source for p in pieces)
+    position = 0
+    for piece in pieces:
+        found = source.find(piece, position)
+        if found < 0:
+            return False
+        position = found + len(piece)
+    return bool(pieces)
 
 
 def evaluate_citations(
     cited: list[int],
     expected: list[int],
     *,
+    required: list[int] | None = None,
     misquoted: set[int] = frozenset(),
 ) -> tuple[float | None, float | None, float | None]:
     """Citation precision/recall/F1 over distinct chunk numbers. A
     ``misquoted`` number still counts as cited but never as correct.
+
+    ``expected`` holds every chunk that supports the answer, ``required`` the
+    ones a complete answer cites (default: all of ``expected``). Recall is over
+    the required count, and a cited alternative stands in for a required chunk
+    left uncited: citing the one table row that gives the answer is full
+    recall, even when other chunks restate it.
 
     Citing nothing when sources were expected gives recall 0 and F1 0;
     precision stays None there, since it is undefined without citations.
     """
     cited_dedup = set(cited)
     expected_dedup = set(expected)
+    required_dedup = (set(required) & expected_dedup) if required else expected_dedup
     if not cited_dedup and not expected_dedup:
         return None, None, None
 
     correct = len((cited_dedup & expected_dedup) - misquoted)
     precision = correct / len(cited_dedup) if cited_dedup else None
-    recall = correct / len(expected_dedup) if expected_dedup else None
+    recall = min(1.0, correct / len(required_dedup)) if required_dedup else None
     f1 = None
     if precision is not None and recall is not None:
         f1 = 0.0 if (precision + recall) == 0 else 2 * precision * recall / (precision + recall)
@@ -845,6 +869,8 @@ def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "
     retrieved = [str(d) for d in line.get("retrieved_documents") or []]
     titles = [str(t) for t in line.get("titles") or []]
     supporting_index = [int(i) for i in (line.get("supporting_index") or [])]
+    required_index = line.get("required_index")
+    required_index = None if required_index is None else [int(i) for i in required_index]
     answer = (line.get("answer") or "").strip()
     row_id = line.get("id", "")
 
@@ -869,6 +895,8 @@ def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "
     kept_documents = [retrieved[i] for i in kept]
     is_unanswerable = not support_set
     gold_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in support_set)
+    required_set = support_set if required_index is None else support_set & set(required_index)
+    required_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in required_set)
 
     context = build_context(kept_titles, kept_documents)
     system_content = build_system_prompt(context, language, refusal_rule)
@@ -886,6 +914,7 @@ def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "
             "chunk_documents": kept_documents,
             "supporting_facts_titles": [titles[i] for i in sorted(support_set)],
             "supporting_chunk_ids": gold_chunk_ids,
+            "required_chunk_ids": required_chunk_ids,
             "is_unanswerable": is_unanswerable,
             "reference_answer": reference_answer,
             "instruction_as_system": True,
@@ -979,6 +1008,7 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
     def _scores(self, model_response, doc):
         spec = doc.specific or {}
         gold_ids = [int(n) for n in spec.get("supporting_chunk_ids", []) or []]
+        required_ids = [int(n) for n in spec.get("required_chunk_ids", []) or []] or None
         chunks = list(spec.get("chunk_documents", []) or [])
         is_unanswerable = bool(spec.get("is_unanswerable", False))
         reference_answer = spec.get("reference_answer", "") or ""
@@ -1013,8 +1043,10 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
 
         answer_em = compute_answer_em(response_text, reference_answer, language=spec.get("language", "en"))
         answer_em_fuzzy = compute_answer_em_fuzzy(response_text, reference_answer)
-        precision_strict, recall_strict, citation_f1_strict = evaluate_citations(cited, gold_ids, misquoted=misquoted)
-        precision_fuzzy, recall_fuzzy, citation_f1_fuzzy = evaluate_citations(cited, gold_ids)
+        precision_strict, recall_strict, citation_f1_strict = evaluate_citations(
+            cited, gold_ids, required=required_ids, misquoted=misquoted
+        )
+        precision_fuzzy, recall_fuzzy, citation_f1_fuzzy = evaluate_citations(cited, gold_ids, required=required_ids)
 
         return {
             "answer_em": answer_em,
@@ -1202,19 +1234,59 @@ def _judge_max_tokens(judge_backend: str, default: int) -> int:
     return default
 
 
-def _judge_backend_options(judge_backend: str) -> dict | None:
-    """Luciole's evaluation settings; engine management belongs to JudgeLLM."""
-    if judge_backend == "vllm":
-        return _VLLM_JUDGE_OPTIONS
-    if judge_backend == "transformers" and _ENABLE_THINKING:
-        logger.warning(
-            "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
-            "the transformers judge keeps its chat template's default."
+class _OfflineCapableJudge(JudgeLLM):
+    """``JudgeLLM`` that builds ``JudgeLM`` directly for the local backends.
+
+    Bypass the parent's HF Hub validation for local weights. Weights load
+    lazily, after generation has released the evaluated model. The vLLM
+    judges share one engine and use the checkpoint's recommended sampling
+    with a fixed seed; size the engine with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``
+    and ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``.
+    """
+
+    def __init__(
+        self,
+        *,
+        judge_model_name: str,
+        template,
+        process_judge_response,
+        judge_backend: str,
+        short_judge_name: str,
+        url: str | None,
+        max_tokens: int,
+    ):
+        if judge_backend in _LOCAL_JUDGE_BACKENDS:
+            if judge_backend == "transformers" and _ENABLE_THINKING:
+                logger.warning(
+                    "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
+                    "the transformers judge keeps its chat template's default."
+                )
+            self.short_judge_name = short_judge_name
+            self.judge = JudgeLM(
+                model=judge_model_name,
+                templates=template,
+                process_judge_response=process_judge_response,
+                judge_backend=judge_backend,
+                url=None,
+                api_key=None,
+                max_tokens=max_tokens,
+                backend_options=_VLLM_JUDGE_OPTIONS if judge_backend == "vllm" else None,
+            )
+            return
+
+        super().__init__(
+            judge_model_name=judge_model_name,
+            template=template,
+            process_judge_response=process_judge_response,
+            judge_backend=judge_backend,
+            short_judge_name=short_judge_name,
+            url=url,
+            max_tokens=max_tokens,
+            backend_options=_JUDGE_BACKEND_OPTIONS,
         )
-    return _JUDGE_BACKEND_OPTIONS if judge_backend == "litellm" else None
 
 
-class LucioleRagFactualJudge(JudgeLLM):
+class LucioleRagFactualJudge(_OfflineCapableJudge):
     """1-5 factual-faithfulness judge, skipped on unanswerable rows."""
 
     def __init__(
@@ -1231,7 +1303,6 @@ class LucioleRagFactualJudge(JudgeLLM):
             short_judge_name="factual_judge",
             url=url,
             max_tokens=_judge_max_tokens(judge_backend, 512),
-            backend_options=_judge_backend_options(judge_backend),
         )
 
     def compute(self, responses, docs, **kwargs):
@@ -1275,7 +1346,7 @@ class LucioleRagFactualJudge(JudgeLLM):
                 results.append(
                     {
                         "factual_judge_accuracy_ge_5": None,
-                        "factual_judge_accuracy_gt_4": None,
+                        "factual_judge_accuracy_ge_4": None,
                         "false_refusal_judge": None,
                     }
                 )
@@ -1284,7 +1355,7 @@ class LucioleRagFactualJudge(JudgeLLM):
             results.append(
                 {
                     "factual_judge_accuracy_ge_5": 1.0 if score >= 5 else 0.0,
-                    "factual_judge_accuracy_gt_4": 1.0 if score >= 4 else 0.0,
+                    "factual_judge_accuracy_ge_4": 1.0 if score >= 4 else 0.0,
                     "false_refusal_judge": 1.0 if parsed["refused"] else 0.0,
                 }
             )
@@ -1293,16 +1364,16 @@ class LucioleRagFactualJudge(JudgeLLM):
 
 
 luciole_rag_factual_judge = SampleLevelMetricGrouping(
-    metric_name=["factual_judge_accuracy_ge_5", "factual_judge_accuracy_gt_4", "false_refusal_judge"],
+    metric_name=["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"],
     higher_is_better={
         "factual_judge_accuracy_ge_5": True,
-        "factual_judge_accuracy_gt_4": True,
+        "factual_judge_accuracy_ge_4": True,
         "false_refusal_judge": False,
     },
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagFactualJudge(),
     corpus_level_fn=_rag_corpus_aggregators(
-        ["factual_judge_accuracy_ge_5", "factual_judge_accuracy_gt_4", "false_refusal_judge"]
+        ["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"]
     ),
     batched_compute=True,
 )
@@ -1353,15 +1424,17 @@ def parse_refusal_judge_response(text: str) -> bool | None:
     return None
 
 
-class LucioleRagRefusalJudge(JudgeLLM):
+class LucioleRagRefusalJudge(_OfflineCapableJudge):
     """Semantic refusal detection on UNANSWERABLE rows.
 
     Complements the pattern-based ``refusal_format_compliance``: it credits a
     refusal however it is worded, so the gap between the two measures how many
-    valid refusals the patterns miss. Answerable rows are skipped (None), and so
-    are rows where nothing was generated -- which the pattern metric instead
-    scores 0, as a compliance failure. The two therefore run on slightly
-    different denominators when a model truncates.
+    valid refusals the patterns miss. Answerable rows are skipped (None). A row
+    where nothing was generated (empty output, or a trace cut by the budget)
+    scores 0 without calling the judge, as the pattern metric does: a model
+    that fails to answer has not refused. ``refusal_judge_coverage`` is the
+    share of unanswerable rows with a score; a row whose verdict cannot be
+    read has none, so a low coverage flags a recall computed on few rows.
     """
 
     def __init__(
@@ -1378,7 +1451,6 @@ class LucioleRagRefusalJudge(JudgeLLM):
             short_judge_name="refusal_judge",
             url=url,
             max_tokens=_judge_max_tokens(judge_backend, 256),
-            backend_options=_judge_backend_options(judge_backend),
         )
 
     def compute(self, responses, docs, **kwargs):
@@ -1395,10 +1467,9 @@ class LucioleRagRefusalJudge(JudgeLLM):
             answer = strip_reasoning(responses[i].final_text[0] if responses[i].final_text else "")
             if not answer.strip():
                 # Nothing was produced (empty generation, or a <think> trace that
-                # ran out of budget). That is neither a refusal nor an attempt to
-                # answer, so it is excluded rather than counted as a failure to
-                # refuse, which would deflate the recall with unrelated failures.
-                scored[i] = None
+                # ran out of budget): no refusal. Leaving these rows out let the
+                # recall rise as generations failed.
+                scored[i] = False
                 continue
             keep_idx.append(i)
             questions.append(doc.query)
@@ -1416,21 +1487,23 @@ class LucioleRagRefusalJudge(JudgeLLM):
                 scored[idx] = refused
 
         results = []
-        for i in range(len(docs)):
+        for i, doc in enumerate(docs):
             refused = scored[i]
-            if refused is None:  # answerable row, empty answer, or judge parse failure
-                results.append({"refusal_judge_recall": None})
+            if not (doc.specific or {}).get("is_unanswerable", False):
+                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": None})
+            elif refused is None:  # unreadable verdict
+                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": 0.0})
             else:
-                results.append({"refusal_judge_recall": 1.0 if refused else 0.0})
+                results.append({"refusal_judge_recall": 1.0 if refused else 0.0, "refusal_judge_coverage": 1.0})
         return results
 
 
 luciole_rag_refusal_judge = SampleLevelMetricGrouping(
-    metric_name=["refusal_judge_recall"],
-    higher_is_better={"refusal_judge_recall": True},
+    metric_name=["refusal_judge_recall", "refusal_judge_coverage"],
+    higher_is_better={"refusal_judge_recall": True, "refusal_judge_coverage": True},
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagRefusalJudge(),
-    corpus_level_fn=_rag_corpus_aggregators(["refusal_judge_recall"]),
+    corpus_level_fn=_rag_corpus_aggregators(["refusal_judge_recall", "refusal_judge_coverage"]),
     batched_compute=True,
 )
 
@@ -1447,12 +1520,13 @@ _PERSONAL_REVISION = "5c051d70aee38aceb590404dd85bfffc986d9d17"
 # Source rows build_luciole_rag_eval.py reads: (repo, config, revision). The
 # subsets in Luciole_RAG_unformatted are byte-identical copies of the personal
 # repo's; hotpot_native_french is not published there. openrag_bench mixes
-# licenses, some non-commercial, so it lives in the private OpenRAG-Bench repo.
+# licenses, some non-commercial, so it lives in the private OpenRAG-Bench repo,
+# pinned to the commit that added required_index.
 SOURCE_DATASETS = {
     "hotpotqa": (_ORG_REPO, "hotpotqa", _ORG_REVISION),
     "hotpot_native_french": (_PERSONAL_REPO, "hotpot_native_french", _PERSONAL_REVISION),
     "tatqa": (_ORG_REPO, "tatqa", _ORG_REVISION),
-    "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "1ac3766a9f916cff04e4c739c070d06cb6b1e1eb"),
+    "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "cc59ec2478ea051eb519b2d73cb30706ad3be11f"),
 }
 # Rows the task reads: the builder's output, one config per subset, in a
 # private repo because openrag_bench holds non-commercial chunks.
