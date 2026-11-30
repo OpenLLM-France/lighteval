@@ -818,7 +818,9 @@ _FRENCH_HINT_RE = re.compile(
 
 
 def detect_language(text: str) -> str:
-    """Cheap FR/EN classifier used to pick the refusal phrase and number conventions."""
+    """Cheap FR/EN classifier, a fallback for rows of no known subset: an
+    English question naming "Téa Leoni" reads as French. The tasks use
+    ``SUBSET_LANGUAGE``."""
     return "fr" if _FRENCH_HINT_RE.search(text or "") else "en"
 
 
@@ -863,13 +865,17 @@ def _shuffle_deterministic(items: list, seed_key: str) -> list:
     return shuffled
 
 
-def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "strict") -> Doc:
+def luciole_rag_prompt(
+    line, task_name: str | None = None, refusal_rule: str = "strict", language: str | None = None
+) -> Doc:
     """Convert one row into a lighteval Doc.
 
     A row without supporting chunks is unanswerable, natively or as a synthetic
     clone built by ``build_luciole_rag_eval.py`` (``synthetic_unanswerable``).
     When ``SHUFFLE_CHUNKS`` is set, the chunks are presented in a per-id
-    deterministic shuffled order to remove position bias.
+    deterministic shuffled order to remove position bias. ``language`` (the
+    subset's, see ``SUBSET_LANGUAGE``) picks the refusal phrase and the number
+    conventions; without it, it is guessed from the question.
     """
     query = line["query"]
     retrieved = [str(d) for d in line.get("retrieved_documents") or []]
@@ -892,7 +898,7 @@ def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "
         )
 
     support_set = {i for i in supporting_index if 0 <= i < len(titles)}
-    language = detect_language(query)
+    language = language or detect_language(query)
     kept = list(range(len(retrieved)))
     if SHUFFLE_CHUNKS:
         kept = _shuffle_deterministic(kept, str(row_id))
@@ -1542,6 +1548,15 @@ DATASET_SOURCES = {subset: (BENCH_REPO, subset, _BENCH_REVISION) for subset in S
 # Reads every subset from another build instead, unpinned, e.g. a local one.
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
 
+# Language of each subset's questions: it picks the imposed refusal phrase of
+# the strict variants and the number conventions of answer matching.
+SUBSET_LANGUAGE = {
+    "hotpotqa": "en",
+    "hotpot_native_french": "fr",
+    "tatqa": "en",
+    "openrag_bench": "en",
+}
+
 DATASET_SUBSETS = [
     "hotpotqa",
     "hotpot_native_french",
@@ -1607,7 +1622,7 @@ def _subset_prompt(subset: str, refusal_rule: str = "strict"):
     def prompt(line, task_name: str | None = None) -> Doc:
         if refusal_rule == "generic" and not _USE_JUDGE:
             _warn_generic_without_judge()
-        return luciole_rag_prompt(line, task_name, refusal_rule=refusal_rule)
+        return luciole_rag_prompt(line, task_name, refusal_rule=refusal_rule, language=SUBSET_LANGUAGE[subset])
 
     return prompt
 

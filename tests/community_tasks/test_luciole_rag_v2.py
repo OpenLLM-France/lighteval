@@ -563,3 +563,22 @@ def test_v1_and_v2_coexist_in_the_registry():
     v1, v2 = configs["community|luciole_rag:hotpotqa"], configs["community|luciole_rag_v2:hotpotqa"]
     assert (v1.version, v2.version) == (1, 2)
     assert v2.hf_repo == "OpenLLM-France/Luciole_RAG_bench" != v1.hf_repo
+
+
+def test_subset_language_beats_the_guess(monkeypatch):
+    monkeypatch.setattr(luciole_rag, "SHUFFLE_CHUNKS", False)
+    assert set(luciole_rag.SUBSET_LANGUAGE) == set(luciole_rag.DATASET_SUBSETS)
+    row = {
+        "id": "q",
+        "query": "Which film starring Téa Leoni came out first?",
+        "titles": ["a"],
+        "retrieved_documents": ["x"],
+        "supporting_index": [0],
+        "answer": "x",
+        "synthetic_unanswerable": False,
+    }
+    assert luciole_rag.detect_language(row["query"]) == "fr"
+    tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
+    doc = tasks["luciole_rag_v2:hotpotqa"].prompt_function(row, "luciole_rag_v2:hotpotqa")
+    assert doc.specific["language"] == "en"
+    assert luciole_rag.REFUSAL_PHRASE["en"] in doc.instruction

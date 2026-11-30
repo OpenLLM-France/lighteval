@@ -116,6 +116,7 @@ from community_tasks.luciole_rag_v2 import (  # noqa: E402
     DATASET_EVAL_SPLITS,
     DATASET_SUBSETS,
     SOURCE_DATASETS,
+    SUBSET_LANGUAGE,
     _extract_json,
     build_context,
     compute_answer_em,
@@ -193,7 +194,10 @@ class BackfillPool:
     # Words found in more chunks than this share say nothing about the topic.
     MAX_DOCUMENT_FREQUENCY = 0.02
 
-    def __init__(self, rows):
+    def __init__(self, rows, language: str | None = None):
+        # Language of the split's questions, for matching the gold answer in a
+        # candidate chunk; None guesses it from each question.
+        self.language = language
         self.chunks: list[tuple[str, str, str]] = []
         postings: dict[str, list[int]] = collections.defaultdict(list)
         for row_id, titles, documents, support in zip(
@@ -270,7 +274,7 @@ def make_unanswerable(row: dict, pool: BackfillPool, excluded_documents: frozens
     documents = [str(d) for d in row["retrieved_documents"]]
     support = sorted({int(i) for i in row["supporting_index"] if 0 <= int(i) < len(titles)})
     answer = (row.get("answer") or "").strip()
-    language = detect_language(query)
+    language = pool.language or detect_language(query)
 
     kept = [i for i in range(len(documents)) if i not in support]
     backfilled = []
@@ -659,7 +663,7 @@ def build_subset(subset: str, args, judge: ContextJudge | None, jev: JevJudge | 
     rows = load_dataset(repo, config, revision=revision, split=split)
     if args.limit:
         rows = rows.select(range(min(args.limit, len(rows))))
-    pool = BackfillPool(rows)
+    pool = BackfillPool(rows, language=SUBSET_LANGUAGE[subset])
     out_dir = args.output / subset
     out_dir.mkdir(parents=True, exist_ok=True)
 

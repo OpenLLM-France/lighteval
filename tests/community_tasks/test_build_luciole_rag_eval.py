@@ -298,3 +298,16 @@ def test_build_keeps_required_index(tmp_path, monkeypatch):
     out = {r["id"]: r for r in Dataset.from_parquet(str(tmp_path / "openrag_bench" / "test.parquet"))}
     assert out["q1"]["synthetic_unanswerable"] and out["q1"]["required_index"] == []
     assert out["q2"]["required_index"] == [0]
+
+
+def test_pool_language_overrides_the_guess():
+    # "1,462" is 1462 in English and 1.462 in French: the language decides
+    # whether a chunk stating 1462 gives the answer away.
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada had 1,462 letters.", "b"], [0], "1,462"),
+        ("q2", ["Ada Lovelace letters"], ["Ada Lovelace wrote 1462 letters."], [], ""),
+    )
+    row = _row(rows, 0) | {"query": "How many letters did Ada Lovelace write to Kénitra?"}
+    guessed = build.make_unanswerable(row, build.BackfillPool(rows))  # "Kénitra" reads as French
+    assert guessed["retrieved_documents"][0] == "Ada Lovelace wrote 1462 letters."
+    assert build.make_unanswerable(row, build.BackfillPool(rows, language="en"))["retrieved_documents"] == ["b"]
