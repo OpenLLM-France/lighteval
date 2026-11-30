@@ -56,16 +56,14 @@ def test_shared_vllm_engine_reloads_after_another_model(monkeypatch):
         def shutdown(self):
             self.alive = False
 
+        def get_tokenizer(self):
+            return SimpleNamespace(apply_chat_template=lambda *args, **kwargs: "prompt")
+
         def generate(self, prompts, **kwargs):
             assert self.alive, "Attempted to use an evicted engine"
             return [SimpleNamespace(outputs=[SimpleNamespace(text=self.model)]) for _ in prompts]
 
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=Engine, SamplingParams=lambda **kwargs: kwargs))
-    monkeypatch.setattr(
-        llm_as_judge,
-        "vllm_get_tokenizer",
-        Mock(return_value=SimpleNamespace(apply_chat_template=lambda *args, **kwargs: "prompt")),
-    )
     monkeypatch.setattr(llm_as_judge, "raise_if_package_not_available", lambda *args: None)
     monkeypatch.setattr(llm_as_judge, "_SHARED_VLLM_ENGINES", {})
     for name in ("LIGHTEVAL_JUDGE_VLLM_KWARGS", "LIGHTEVAL_JUDGE_MAX_MODEL_LEN", "LIGHTEVAL_JUDGE_GPU_MEM_UTIL"):
@@ -99,15 +97,13 @@ def test_unshared_vllm_engine_is_shut_down_after_its_batch(monkeypatch, caplog):
         def shutdown(self):
             self.alive = False
 
+        def get_tokenizer(self):
+            return SimpleNamespace(apply_chat_template=lambda *args, **kwargs: "prompt")
+
         def generate(self, prompts, **kwargs):
             return [SimpleNamespace(outputs=[SimpleNamespace(text="verdict")]) for _ in prompts]
 
     monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=Engine, SamplingParams=lambda **kwargs: kwargs))
-    monkeypatch.setattr(
-        llm_as_judge,
-        "vllm_get_tokenizer",
-        Mock(return_value=SimpleNamespace(apply_chat_template=lambda *args, **kwargs: "prompt")),
-    )
     monkeypatch.setattr(llm_as_judge, "raise_if_package_not_available", lambda *args: None)
     monkeypatch.setattr(llm_as_judge, "_SHARED_VLLM_ENGINES", {})
     # Options meant for litellm are ignored by the vllm judge, as they were before.
@@ -115,6 +111,29 @@ def test_unshared_vllm_engine_is_shut_down_after_its_batch(monkeypatch, caplog):
     assert "concurrent_requests" in caplog.text
     assert _batch(judge)[0] == ["verdict", "verdict"]
     assert judge.pipe is None and not engines[0].alive
+
+
+def test_vllm_judge_renders_prompts_with_the_engine_tokenizer(monkeypatch):
+    rendered = []
+
+    class Engine:
+        def __init__(self, **kwargs):
+            self.tokenizer_name = kwargs.get("tokenizer", kwargs["model"])
+            self.llm_engine = SimpleNamespace(engine_core=SimpleNamespace(shutdown=lambda: None))
+
+        def get_tokenizer(self):
+            return SimpleNamespace(apply_chat_template=lambda *args, **kwargs: f"<{self.tokenizer_name}>")
+
+        def generate(self, prompts, **kwargs):
+            rendered.extend(prompts)
+            return [SimpleNamespace(outputs=[SimpleNamespace(text="verdict")]) for _ in prompts]
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=Engine, SamplingParams=lambda **kwargs: kwargs))
+    monkeypatch.setattr(llm_as_judge, "raise_if_package_not_available", lambda *args: None)
+    monkeypatch.setattr(llm_as_judge, "_SHARED_VLLM_ENGINES", {})
+    monkeypatch.setenv("LIGHTEVAL_JUDGE_VLLM_KWARGS", '{"tokenizer": "judge-tokenizer"}')
+    _batch(JudgeLM("judge-weights", _messages, str, "vllm"))
+    assert rendered == ["<judge-tokenizer>", "<judge-tokenizer>"]
 
 
 @pytest.mark.parametrize("questions", [("first",), ("first", "second"), ()])

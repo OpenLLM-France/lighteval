@@ -37,7 +37,7 @@ from requests.exceptions import HTTPError
 from tqdm import tqdm
 from tqdm.asyncio import tqdm_asyncio
 
-from lighteval.utils.imports import raise_if_package_not_available, vllm_get_tokenizer
+from lighteval.utils.imports import raise_if_package_not_available
 from lighteval.utils.utils import DEFAULT_REASONING_TAG_PAIRS, as_list
 
 
@@ -163,8 +163,10 @@ def _load_vllm_judge(model: str, options: VllmBackendOptions) -> tuple:
     for other in list(_SHARED_VLLM_ENGINES):
         _shutdown_vllm_engine(_SHARED_VLLM_ENGINES.pop(other)[0])
 
-    tokenizer = vllm_get_tokenizer(model, tokenizer_mode="auto")
-    loaded = (LLM(**kwargs), tokenizer)
+    engine = LLM(**kwargs)
+    # The engine's own tokenizer renders the chat template: the one a
+    # "tokenizer" in LIGHTEVAL_JUDGE_VLLM_KWARGS names, not the model's.
+    loaded = (engine, engine.get_tokenizer())
     if options.share_engine:
         _SHARED_VLLM_ENGINES[key] = loaded
     return loaded
