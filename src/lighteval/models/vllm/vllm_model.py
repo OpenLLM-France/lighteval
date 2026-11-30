@@ -40,8 +40,8 @@ from lighteval.models.thinking import (
     DEFAULT_THINKING_BUDGET,
     ThinkingGenSample,
     ensure_reasoning_tags_decodable,
-    reasoning_stop_config,
     resolve_is_thinking_model,
+    resolve_reasoning_spec,
     resolve_reasoning_tags,
     two_phase_generate,
 )
@@ -360,22 +360,27 @@ class VLLMModel(LightevalModel):
             config.generation_parameters.thinking_budget is not None,
             config.chat_template_kwargs,
         )
-        # Reasoning tags this model actually emits (``<think>``/``</think>`` by default, or e.g.
-        # Mistral ``[THINK]``/``[/THINK]`` when declared as special tokens).
-        self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)
+        # How this model delimits reasoning from answer: ``<think>``/``</think>`` by default, Mistral
+        # ``[THINK]``/``[/THINK]`` when declared as special tokens, or harmony ``analysis``/``final``
+        # channels (e.g. Olala). Drives the two-phase stop/split (see _greedy_until).
+        self.reasoning_spec = resolve_reasoning_spec(self.tokenizer)
+        self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)  # tag pair, for the check below
         if self.is_thinking_model:
             logger.info(
                 "Detected a thinking model: reasoning will be generated with a separate budget "
                 f"(thinking_budget={self.config.generation_parameters.thinking_budget or DEFAULT_THINKING_BUDGET}) "
-                f"and max_new_tokens/generation_size will apply only to the answer after {self.reasoning_tags[1]}."
+                f"and max_new_tokens/generation_size will apply only to the answer (reasoning delimiter: "
+                f"{self.reasoning_spec.label})."
             )
             # vLLM decodes with skip_special_tokens=True by default, which strips special reasoning
             # tags (e.g. Mistral [THINK]/[/THINK]) from the text. vLLM can still stop phase 1 on the
             # tag's token id (see reasoning_stop_config), so that case is handled; fail fast only if
-            # the tag is stripped AND there is no token id to stop on.
-            ensure_reasoning_tags_decodable(
-                self.tokenizer, self.reasoning_tags, skip_special_tokens=True, token_id_stop_supported=True
-            )
+            # the tag is stripped AND there is no token id to stop on. Channel models already stop on
+            # the <|channel_end|> token id, so they never hit this.
+            if not self.reasoning_spec.is_channel:
+                ensure_reasoning_tags_decodable(
+                    self.tokenizer, self.reasoning_tags, skip_special_tokens=True, token_id_stop_supported=True
+                )
 
         # Initialize cache for tokenization and predictions
         self._cache = SampleCache(config)
@@ -670,9 +675,10 @@ class VLLMModel(LightevalModel):
             inputs = self._truncate_context(inputs, truncation_budget)
 
             if self.is_thinking_model:
-                # Stop phase 1 on the end tag's token id (robust when decoding strips a special tag,
-                # e.g. Mistral [/THINK]) or, for string tags (</think>), fall back to the string stop.
-                close_tag_ids, stop_thinking_token_ids = reasoning_stop_config(self.tokenizer, self.reasoning_tags[1])
+                # Delimit reasoning via the model's reasoning spec: tag pair (stop on the end tag's
+                # string and/or token id) or harmony channels (stop phase 1 on <|channel_end|>, re-open
+                # the final channel, present the combined text with the canonical </think> delimiter).
+                spec = self.reasoning_spec
                 results.extend(
                     two_phase_generate(
                         inputs=inputs,
@@ -681,9 +687,12 @@ class VLLMModel(LightevalModel):
                         answer_budget=max_new_tokens,
                         num_samples=num_samples,
                         generate_fn=self._thinking_generate_fn,
-                        close_tag_ids=close_tag_ids,
-                        end_tag=self.reasoning_tags[1],
-                        stop_thinking_token_ids=stop_thinking_token_ids,
+                        close_tag_ids=spec.between_ids,
+                        end_tag=spec.text_delimiter,
+                        stop_thinking_token_ids=spec.stop_token_ids,
+                        stop_thinking_strings=spec.stop_strings,
+                        trailing_strip_ids=spec.trailing_strip_ids,
+                        trailing_strip_text=spec.trailing_strip_text,
                     )
                 )
                 continue

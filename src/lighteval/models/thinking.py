@@ -120,6 +120,113 @@ def reasoning_stop_config(tokenizer, end_tag: str) -> tuple[list[int], list[int]
     return tokenizer.encode(end_tag, add_special_tokens=False), []
 
 
+# --- Channel / harmony reasoning (e.g. OVHaiLLM Olala, gpt-oss) ------------------------------------
+# Some models do not wrap reasoning in <think>…</think> but emit it in a dedicated "analysis" channel
+# and the answer in a "final" channel, delimited by special tokens (<|channel_start|>, <|channel_end|>,
+# <|content|>). Those delimiters are *special* tokens that skip_special_tokens strips from the decoded
+# text, so they cannot be matched as strings. We therefore stop phase-1 reasoning on the
+# <|channel_end|> *token id*, re-prime the final channel for phase 2, and present the combined text
+# with the canonical </think> delimiter so the downstream reasoning-stripping (remove_reasoning_tags /
+# split_reasoning) stays uniform across tag-pair and channel models.
+CHANNEL_START_TOKEN = "<|channel_start|>"
+CHANNEL_END_TOKEN = "<|channel_end|>"
+CHANNEL_CONTENT_TOKEN = "<|content|>"
+REASONING_CHANNEL = "analysis"
+ANSWER_CHANNEL = "final"
+
+
+def _token_id(tokenizer, token: str) -> Optional[int]:
+    try:
+        return (tokenizer.get_vocab() or {}).get(token)
+    except Exception:
+        return None
+
+
+def channel_reasoning_ids(tokenizer) -> Optional[dict]:
+    """Harmony channel-reasoning token ids for this tokenizer, or None if it lacks the channel tokens.
+
+    Returns the channel start/end/content ids plus the encoded ``analysis``/``final`` channel-name ids
+    — enough to stop phase-1 reasoning at the channel boundary and re-prime the answer channel.
+    """
+    start = _token_id(tokenizer, CHANNEL_START_TOKEN)
+    end = _token_id(tokenizer, CHANNEL_END_TOKEN)
+    content = _token_id(tokenizer, CHANNEL_CONTENT_TOKEN)
+    if start is None or end is None or content is None:
+        return None
+    try:
+        analysis = tokenizer.encode(REASONING_CHANNEL, add_special_tokens=False)
+        final = tokenizer.encode(ANSWER_CHANNEL, add_special_tokens=False)
+    except Exception:
+        return None
+    if not analysis or not final:
+        return None
+    return {"start": start, "end": end, "content": content, "analysis": analysis, "final": final}
+
+
+def _prompt_opens_analysis_channel(rendered_prompt: str) -> bool:
+    """Whether a rendered generation prompt primes an *open* ``analysis`` channel (e.g. Olala).
+
+    True when the last channel opened is ``analysis`` and it is not yet closed — the channel analogue
+    of `prompt_primes_thinking`. This drives detection for harmony/channel reasoning models.
+    """
+    idx = rendered_prompt.rfind(CHANNEL_START_TOKEN)
+    if idx == -1:
+        return False
+    tail = rendered_prompt[idx:]
+    return tail.startswith(f"{CHANNEL_START_TOKEN}{REASONING_CHANNEL}{CHANNEL_CONTENT_TOKEN}") and (
+        CHANNEL_END_TOKEN not in tail
+    )
+
+
+@dataclass
+class ReasoningSpec:
+    """How a model delimits reasoning from answer, with the parameters `two_phase_generate` needs.
+
+    Covers both tag-pair reasoning (``<think>``/``</think>``, ``[THINK]``/``[/THINK]``) and harmony
+    channel reasoning (``analysis``/``final``). ``is_channel`` is only informational; the backend
+    passes the remaining fields straight to `two_phase_generate`, which is format-agnostic.
+    """
+
+    is_channel: bool
+    label: str  # for logging: the end tag, or "analysis->final channel"
+    between_ids: list[int]  # appended to the phase-1 tokens: close reasoning + open the answer
+    text_delimiter: str  # inserted between reasoning and answer in the combined decoded text
+    stop_token_ids: list[int]  # phase-1 stop token ids
+    stop_strings: list[str]  # phase-1 stop strings
+    trailing_strip_ids: list[int]  # ids phase-1 may leave trailing, stripped before re-appending
+    trailing_strip_text: str  # text phase-1 may leave trailing, stripped before the delimiter
+
+
+def resolve_reasoning_spec(tokenizer) -> ReasoningSpec:
+    """Build the reasoning-delimiter spec for this model: harmony channels if present, else tag pair."""
+    ch = channel_reasoning_ids(tokenizer)
+    if ch is not None:
+        # Between phases: close the analysis channel and open the final channel.
+        between = [ch["end"], ch["start"], *ch["final"], ch["content"]]
+        return ReasoningSpec(
+            is_channel=True,
+            label=f"{REASONING_CHANNEL}->{ANSWER_CHANNEL} channel",
+            between_ids=between,
+            text_delimiter=THINK_END_TAG,  # canonical delimiter so downstream stripping stays uniform
+            stop_token_ids=[ch["end"]],  # stop phase-1 analysis at <|channel_end|>
+            stop_strings=[],  # the channel delimiters are special tokens: no string to stop on
+            trailing_strip_ids=[ch["end"]],  # phase 1 stops on <|channel_end|> (kept in token_ids)
+            trailing_strip_text="",  # that delimiter is a special token, never in the decoded text
+        )
+    tags = resolve_reasoning_tags(tokenizer)
+    close_tag_ids, stop_token_ids = reasoning_stop_config(tokenizer, tags[1])
+    return ReasoningSpec(
+        is_channel=False,
+        label=tags[1],
+        between_ids=close_tag_ids,
+        text_delimiter=tags[1],
+        stop_token_ids=stop_token_ids,
+        stop_strings=[tags[1]],
+        trailing_strip_ids=close_tag_ids,
+        trailing_strip_text=tags[1],
+    )
+
+
 def reasoning_tags_are_special(tokenizer, tags: tuple[str, str]) -> bool:
     """Whether both tags are flagged as *special* tokens.
 
@@ -205,7 +312,7 @@ def prompt_primes_thinking(rendered_prompt: str, tags: tuple[str, str] = (THINK_
     return end_tag not in rendered_prompt[idx:]
 
 
-def detect_thinking_model(
+def detect_thinking_model(  # noqa: C901
     tokenizer, use_chat_template: bool, enable_thinking: Optional[bool], chat_template_kwargs: Optional[dict] = None
 ) -> bool:
     """Decide from the tokenizer chat template whether the model reasons before answering.
@@ -262,6 +369,17 @@ def detect_thinking_model(
             add_generation_prompt=True,
             **extra,
         )
+
+    # Signal 0b: harmony channel reasoning (e.g. OVHaiLLM Olala, gpt-oss) — the configured generation
+    # prompt primes an open ``analysis`` channel. Detected by rendering, since the channel delimiters
+    # are special tokens; forwarding chat_template_kwargs lets a template that gates reasoning on, e.g.,
+    # reasoning_effort be probed in its configured mode (and disabled via reasoning_effort stays off).
+    if channel_reasoning_ids(tokenizer) is not None:
+        try:
+            if _prompt_opens_analysis_channel(_render(enable_thinking)):
+                return True
+        except Exception:
+            pass
 
     # Signal 1: the configured generation prompt primes an open start tag.
     try:
@@ -323,6 +441,9 @@ def two_phase_generate(
     close_tag_ids: list[int],
     end_tag: str = THINK_END_TAG,
     stop_thinking_token_ids: Optional[list[int]] = None,
+    stop_thinking_strings: Optional[list[str]] = None,
+    trailing_strip_ids: Optional[list[int]] = None,
+    trailing_strip_text: Optional[str] = None,
 ) -> list[ModelResponse]:
     """Two-phase generation for thinking models, shared by every generative backend.
 
@@ -342,9 +463,17 @@ def two_phase_generate(
     (Mistral); empty for string tags (``</think>``). See `reasoning_stop_config`.
     """
     stop_thinking_token_ids = list(stop_thinking_token_ids or [])
-    # Phase 1: reasoning, stopped at the end tag (by string and/or by its token id), at the budget,
-    # or when the model ends its turn with EOS.
-    thinking_samples = generate_fn(inputs, thinking_budget, [end_tag], stop_thinking_token_ids, num_samples)
+    # Defaults reproduce the tag-pair behavior: stop on the end tag string, strip a trailing end tag.
+    # Channel models decouple these (stop on <|channel_end|>'s id, re-open the final channel) via the
+    # explicit params below.
+    stop_thinking_strings = [end_tag] if stop_thinking_strings is None else list(stop_thinking_strings)
+    trailing_strip_ids = close_tag_ids if trailing_strip_ids is None else list(trailing_strip_ids)
+    trailing_strip_text = end_tag if trailing_strip_text is None else trailing_strip_text
+    # Phase 1: reasoning, stopped at the reasoning boundary (by string and/or by token id), at the
+    # budget, or when the model ends its turn with EOS.
+    thinking_samples = generate_fn(
+        inputs, thinking_budget, stop_thinking_strings, stop_thinking_token_ids, num_samples
+    )
 
     # Flatten the phase-1 samples, remembering which doc each belongs to.
     flat_doc: list[int] = []
@@ -372,13 +501,17 @@ def two_phase_generate(
             reasoning_truncated.append(False)
             phase2_index.append(None)
         else:
-            # Re-append the end tag once (also closes a reasoning that hit the budget). Strip any
-            # trailing tag first: vLLM keeps the stop token in token_ids (not in text), and doubling
-            # it would feed the answer phase "</think></think>".
+            # Close the reasoning and open the answer once (also force-closes a reasoning that hit the
+            # budget). Strip the trailing phase-1 stop first: vLLM keeps the stop token in token_ids
+            # (not in text), and doubling it would corrupt the answer-phase context.
             raw_tokens = list(sample.token_ids)
-            if close_tag_ids and raw_tokens[-len(close_tag_ids) :] == close_tag_ids:
-                raw_tokens = raw_tokens[: -len(close_tag_ids)]
-            raw_text = sample.text[: -len(end_tag)] if (end_tag and sample.text.endswith(end_tag)) else sample.text
+            if trailing_strip_ids and raw_tokens[-len(trailing_strip_ids) :] == trailing_strip_ids:
+                raw_tokens = raw_tokens[: -len(trailing_strip_ids)]
+            raw_text = (
+                sample.text[: -len(trailing_strip_text)]
+                if (trailing_strip_text and sample.text.endswith(trailing_strip_text))
+                else sample.text
+            )
             text = raw_text + end_tag
             tokens = raw_tokens + close_tag_ids
             thinking_texts.append(text)

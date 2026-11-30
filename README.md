@@ -205,6 +205,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - `enable_thinking` option
 - Pass-through for arbitrary chat-template kwargs via `chat_template_kwargs` (e.g. `chat_template_kwargs={reasoning_effort:high}` for models like Bielik-11B-v3.1 that gate reasoning on `reasoning_effort` rather than `enable_thinking`)
 - Automatic detection of thinking models and their reasoning tags — `<think>…</think>` and Mistral `[THINK]…[/THINK]`
+- Channel/harmony reasoning models (e.g. OVHaiLLM Olala, gpt-oss style): reasoning in an `analysis` channel with the answer in a `final` channel is handled like the tag-based models (two-phase budget stopping on the channel boundary, reasoning stripped before scoring, thinking metrics), through a unified reasoning-format abstraction
 - Robust stripping of reasoning traces (including models that prime the opening tag in the generation prompt)
 - Per-generation diagnostics reported automatically on every generative task: `truncation_rate` / `thinking_truncation_rate` (answer or reasoning hit its token budget) and `loop_rate` / `thinking_loop_rate` (answer or reasoning ends in a repetition loop)
 - Thinking is disabled automatically for non-generative tasks (multiple-choice and other loglikelihood/perplexity scoring): the generation prompt no longer primes an open `<think>`, so each candidate is scored as the answer (after an empty `<think></think>`) instead of as the start of the reasoning
