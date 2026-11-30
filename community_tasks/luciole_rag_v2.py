@@ -1564,8 +1564,7 @@ DATASET_SUBSETS = [
     "openrag_bench",
 ]
 
-# Per-subset evaluation split. Defaults to "test" where available, falling
-# back to "validation" for subsets that only ship train+validation.
+# Per-subset evaluation split: the one split Luciole_RAG_bench publishes.
 DATASET_EVAL_SPLITS = {
     "hotpotqa": "validation",
     "hotpot_native_french": "test",
@@ -1573,12 +1572,9 @@ DATASET_EVAL_SPLITS = {
     "openrag_bench": "test",
 }
 
-DATASET_AVAIL_SPLITS = {
-    "hotpotqa": ["train", "validation"],
-    "hotpot_native_french": ["test"],
-    "tatqa": ["train", "validation", "test"],
-    "openrag_bench": ["test"],
-}
+# Only the published split: lighteval takes few-shot examples from "train"
+# when a task declares one, and Luciole_RAG_bench has none.
+DATASET_AVAIL_SPLITS = {subset: [split] for subset, split in DATASET_EVAL_SPLITS.items()}
 
 # LLM-as-judge factual scoring is opt-in (adds one API call per answerable
 # sample). Enable with LUCIOLE_RAG_USE_JUDGE=1.
@@ -1637,7 +1633,7 @@ def _make_task(subset: str, refusal_rule: str = "strict") -> LightevalTaskConfig
         hf_repo=repo,
         hf_subset=config,
         hf_revision=revision,
-        hf_avail_splits=DATASET_AVAIL_SPLITS.get(subset, ["train", "test"]),
+        hf_avail_splits=DATASET_AVAIL_SPLITS[subset],
         evaluation_splits=[evaluation_split],
         few_shots_split=None,
         few_shots_select=None,

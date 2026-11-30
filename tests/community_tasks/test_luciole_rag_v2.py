@@ -582,3 +582,8 @@ def test_subset_language_beats_the_guess(monkeypatch):
     doc = tasks["luciole_rag_v2:hotpotqa"].prompt_function(row, "luciole_rag_v2:hotpotqa")
     assert doc.specific["language"] == "en"
     assert luciole_rag.REFUSAL_PHRASE["en"] in doc.instruction
+
+
+def test_tasks_declare_only_the_published_split():
+    for task in luciole_rag.TASKS_TABLE:
+        assert list(task.hf_avail_splits) == list(task.evaluation_splits)
