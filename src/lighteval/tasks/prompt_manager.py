@@ -61,16 +61,27 @@ class PromptManager:
         does not generate: the candidate continuations are *scored*. An open ``<think>`` in the
         generation prompt would make each scored continuation (e.g. an MCQ choice) the start of the
         reasoning rather than the answer, so the choice must instead be scored as the answer.
+        Channel models (e.g. Olala) ignore ``enable_thinking`` and are switched off with
+        ``reasoning_effort="disabled"`` instead. These forced values override user kwargs.
         """
-        enable_thinking = self.enable_thinking
-        if doc is not None and doc.sampling_methods and SamplingMethod.GENERATIVE not in doc.sampling_methods:
-            enable_thinking = False
         kwargs = {}
-        if enable_thinking is not None:
-            kwargs["enable_thinking"] = enable_thinking
+        if self.enable_thinking is not None:
+            kwargs["enable_thinking"] = self.enable_thinking
         if self.chat_template_kwargs:
             kwargs.update(self.chat_template_kwargs)
+        if doc is not None and doc.sampling_methods and SamplingMethod.GENERATIVE not in doc.sampling_methods:
+            kwargs["enable_thinking"] = False
+            if self._is_channel_model():
+                kwargs["reasoning_effort"] = "disabled"
         return kwargs
+
+    def _is_channel_model(self) -> bool:
+        """Whether the tokenizer uses harmony-style reasoning channels (cached)."""
+        if not hasattr(self, "_channel_model"):
+            from lighteval.models.thinking import channel_reasoning_ids
+
+            self._channel_model = self.tokenizer is not None and channel_reasoning_ids(self.tokenizer) is not None
+        return self._channel_model
 
     def prepare_prompt(self, doc: Doc) -> str:
         """Prepare a prompt from a document, either using chat template or plain text format.

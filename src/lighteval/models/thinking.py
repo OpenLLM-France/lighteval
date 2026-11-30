@@ -145,8 +145,8 @@ def _token_id(tokenizer, token: str) -> Optional[int]:
 def channel_reasoning_ids(tokenizer) -> Optional[dict]:
     """Harmony channel-reasoning token ids for this tokenizer, or None if it lacks the channel tokens.
 
-    Returns the channel start/end/content ids plus the encoded ``analysis``/``final`` channel-name ids
-    — enough to stop phase-1 reasoning at the channel boundary and re-prime the answer channel.
+    Returns the channel start/end/content ids plus the encoded ``analysis``/``final`` channel-name ids,
+    enough to stop phase-1 reasoning at the channel boundary and re-prime the answer channel.
     """
     start = _token_id(tokenizer, CHANNEL_START_TOKEN)
     end = _token_id(tokenizer, CHANNEL_END_TOKEN)
