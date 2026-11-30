@@ -89,7 +89,7 @@ Detection of refusal is lenient: it matches the shorter invariant core of the
 canonical phrase (e.g. ``do not allow me to answer`` / ``ne permettent pas de
 répondre``), so common paraphrases of the prefix ("The provided context...",
 "The available/retrieved documents...") still count as refusals. The language of the refusal phrase
-(FR/EN) is detected per row from the query.
+(FR/EN) is the subset's (``SUBSET_LANGUAGE``): French for hotpot_native_french, English otherwise.
 
 Refusal metrics
 ---------------
