@@ -163,13 +163,20 @@ def ensure_reasoning_tags_decodable(
 class ThinkingGenSample:
     """One generated sample as returned by a backend's ``generate_fn``.
 
-    ``text`` and ``token_ids`` must be *consistent* and must **exclude** the stop sequence
-    (``</think>``): the orchestrator appends the closing tag itself, exactly once, so a
-    generate_fn that leaves the stop string in would double it.
+    ``text`` and ``token_ids`` should *exclude* the stop sequence (``</think>``); the orchestrator
+    appends it once. If a backend leaves a trailing end tag in either (e.g. vLLM keeps the stop token
+    in ``token_ids`` but strips it from ``text``), the orchestrator drops one before re-appending, so
+    it ends up present exactly once in both.
+
+    ``ended_at_eos`` is True when phase-1 generation stopped because the model emitted EOS (it ended
+    its turn), as opposed to stopping at the reasoning end tag or the thinking budget. A backend that
+    cannot tell leaves it False. When True, the sample is already a complete response (reasoning and
+    answer) and the orchestrator returns it as-is, with no end tag appended and no answer phase.
     """
 
     text: str
     token_ids: list[int]
+    ended_at_eos: bool = False
 
 
 # A backend generation primitive: given a batch of pre-tokenized prompts, a max number of new
@@ -198,7 +205,9 @@ def prompt_primes_thinking(rendered_prompt: str, tags: tuple[str, str] = (THINK_
     return end_tag not in rendered_prompt[idx:]
 
 
-def detect_thinking_model(tokenizer, use_chat_template: bool, enable_thinking: Optional[bool]) -> bool:
+def detect_thinking_model(
+    tokenizer, use_chat_template: bool, enable_thinking: Optional[bool], chat_template_kwargs: Optional[dict] = None
+) -> bool:
     """Decide from the tokenizer chat template whether the model reasons before answering.
 
     We look for any of three signals:
@@ -242,7 +251,11 @@ def detect_thinking_model(tokenizer, use_chat_template: bool, enable_thinking: O
     tags = resolve_reasoning_tags(tokenizer)
 
     def _render(et: Optional[bool]) -> str:
-        extra = {} if et is None else {"enable_thinking": et}
+        # Render exactly as the eval will: forward the same chat_template_kwargs (e.g.
+        # reasoning_effort) so a template that only primes <think> in a given reasoning mode is
+        # detected in that mode. Needed for models that gate reasoning on a template kwarg rather than
+        # enable_thinking (e.g. Bielik's reasoning_effort).
+        extra = {**(chat_template_kwargs or {}), **({"enable_thinking": et} if et is not None else {})}
         return tokenizer.apply_chat_template(
             [{"role": "user", "content": ""}],
             tokenize=False,
@@ -283,6 +296,7 @@ def resolve_is_thinking_model(
     use_chat_template: bool,
     enable_thinking: Optional[bool],
     thinking_budget_is_set: bool,
+    chat_template_kwargs: Optional[dict] = None,
 ) -> bool:
     """Whether to use two-phase thinking generation for this model.
 
@@ -295,7 +309,7 @@ def resolve_is_thinking_model(
     """
     if thinking_budget_is_set:
         return True
-    return detect_thinking_model(tokenizer, use_chat_template, enable_thinking)
+    return detect_thinking_model(tokenizer, use_chat_template, enable_thinking, chat_template_kwargs)
 
 
 def two_phase_generate(
@@ -312,10 +326,12 @@ def two_phase_generate(
 ) -> list[ModelResponse]:
     """Two-phase generation for thinking models, shared by every generative backend.
 
-    Phase 1 generates the reasoning, stopping at the end tag (or at ``thinking_budget`` tokens).
-    We always re-append the end tag afterwards, which both closes a reasoning that ran out of
-    budget without stopping and restores the tag the stop condition strips, so the answer phase
-    always starts from a well-formed ``...<end_tag>``. Phase 2 generates the answer with
+    Phase 1 generates the reasoning, stopping at the end tag, at ``thinking_budget`` tokens, or when
+    the model ends its turn with EOS. A sample that ended on EOS is already a complete response and is
+    returned as-is (no end tag appended, no answer phase) -- appending ``</think>`` there would mark
+    the whole output as reasoning and the downstream reasoning-stripping would then discard the
+    answer. Otherwise the end tag is re-appended (closing a reasoning that hit the budget, and
+    restoring the tag the stop condition strips) and phase 2 generates the answer with
     ``answer_budget`` tokens. The returned text/tokens concatenate both phases, so downstream
     reasoning-tag stripping and the details logs see the full generation.
 
@@ -326,37 +342,78 @@ def two_phase_generate(
     (Mistral); empty for string tags (``</think>``). See `reasoning_stop_config`.
     """
     stop_thinking_token_ids = list(stop_thinking_token_ids or [])
-    # Phase 1: reasoning, stopped at the end tag (by string and/or by its token id).
+    # Phase 1: reasoning, stopped at the end tag (by string and/or by its token id), at the budget,
+    # or when the model ends its turn with EOS.
     thinking_samples = generate_fn(inputs, thinking_budget, [end_tag], stop_thinking_token_ids, num_samples)
 
-    phase2_inputs: list[list[int]] = []
-    thinking_texts: list[str] = []
-    thinking_tokens: list[list[int]] = []
+    # Flatten the phase-1 samples, remembering which doc each belongs to.
+    flat_doc: list[int] = []
+    flat_samples: list[ThinkingGenSample] = []
     samples_per_doc: list[int] = []
     for i, samples in enumerate(thinking_samples):
         samples_per_doc.append(len(samples))
         for sample in samples:
-            # generate_fn returns text/tokens without the end-tag stop: close it explicitly (this
-            # also closes a reasoning that hit the budget without ever emitting the end tag).
-            text = sample.text + end_tag
-            tokens = list(sample.token_ids) + close_tag_ids
+            flat_doc.append(i)
+            flat_samples.append(sample)
+
+    # Decide per sample whether an answer phase is needed. A sample whose phase 1 ended on EOS is
+    # already complete (the model finished its turn, answer included): keep it as-is, with no end tag
+    # and no phase 2. Only samples that stopped at the end tag (ready to answer) or hit the thinking
+    # budget (truncated reasoning, force-closed) get an answer phase.
+    thinking_texts: list[str] = []
+    thinking_tokens: list[list[int]] = []
+    reasoning_truncated: list[bool] = []
+    phase2_index: list[Optional[int]] = []  # position of this sample in answer_samples, or None
+    phase2_inputs: list[list[int]] = []
+    for sample, i in zip(flat_samples, flat_doc):
+        if sample.ended_at_eos:
+            thinking_texts.append(sample.text)
+            thinking_tokens.append(list(sample.token_ids))
+            reasoning_truncated.append(False)
+            phase2_index.append(None)
+        else:
+            # Re-append the end tag once (also closes a reasoning that hit the budget). Strip any
+            # trailing tag first: vLLM keeps the stop token in token_ids (not in text), and doubling
+            # it would feed the answer phase "</think></think>".
+            raw_tokens = list(sample.token_ids)
+            if close_tag_ids and raw_tokens[-len(close_tag_ids) :] == close_tag_ids:
+                raw_tokens = raw_tokens[: -len(close_tag_ids)]
+            raw_text = sample.text[: -len(end_tag)] if (end_tag and sample.text.endswith(end_tag)) else sample.text
+            text = raw_text + end_tag
+            tokens = raw_tokens + close_tag_ids
             thinking_texts.append(text)
             thinking_tokens.append(tokens)
+            # Budget was measured against the raw phase-1 length (before the strip).
+            reasoning_truncated.append(len(sample.token_ids) >= thinking_budget)
+            phase2_index.append(len(phase2_inputs))
             phase2_inputs.append(list(inputs[i]) + tokens)
 
     # Phase 2: answer, continuing after the (now closed) reasoning. One sample each, since the
-    # reasoning that precedes it is already fixed.
-    answer_samples = generate_fn(phase2_inputs, answer_budget, [], [], 1)
+    # reasoning that precedes it is already fixed. Skipped entirely when every sample ended on EOS.
+    answer_samples = generate_fn(phase2_inputs, answer_budget, [], [], 1) if phase2_inputs else []
 
     responses: list[ModelResponse] = []
     flat = 0
-    for i, samples in enumerate(thinking_samples):
+    for i, n in enumerate(samples_per_doc):
         texts: list[str] = []
         token_ids: list[list[int]] = []
-        for _ in range(samples_per_doc[i]):
-            answer = answer_samples[flat][0]
-            texts.append(thinking_texts[flat] + answer.text)
-            token_ids.append(thinking_tokens[flat] + list(answer.token_ids))
+        answer_truncated: list[bool] = []
+        reason_truncated: list[bool] = []
+        for _ in range(n):
+            j = phase2_index[flat]
+            if j is None:
+                # EOS-complete sample: the phase-1 output is the whole response.
+                texts.append(thinking_texts[flat])
+                token_ids.append(thinking_tokens[flat])
+                answer_truncated.append(False)
+                reason_truncated.append(False)
+            else:
+                answer = answer_samples[j][0]
+                texts.append(thinking_texts[flat] + answer.text)
+                token_ids.append(thinking_tokens[flat] + list(answer.token_ids))
+                # Keep the two budgets separate: the answer phase vs the reasoning phase.
+                answer_truncated.append(bool(answer_budget is not None and len(answer.token_ids) >= answer_budget))
+                reason_truncated.append(reasoning_truncated[flat])
             flat += 1
         responses.append(
             ModelResponse(
@@ -364,6 +421,8 @@ def two_phase_generate(
                 text=texts,
                 output_tokens=token_ids,
                 input_tokens=list(inputs[i]),
+                output_truncated=answer_truncated,
+                reasoning_truncated=reason_truncated,
             )
         )
     return responses

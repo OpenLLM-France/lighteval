@@ -174,7 +174,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - **BBH** (BIG-Bench-Hard) and **BBH-fr** (French), with chain-of-thought
 - **EIFFEL** — French idiomatic-expression MCQ
 - **CARTE** — French regional/cultural knowledge (with abstention-aware metrics)
-- **INCLUDE** — multilingual regional-knowledge exams
+- **INCLUDE** — multilingual regional-knowledge exams, with per-language cultural-sensitivity variants (agnostic / non-agnostic / culture) on top of the full set
 - **Multilingual PIQA** — physical commonsense
 - **Multilingual AIME 2025** (French, German, …)
 - **BLEnD** — multilingual everyday cultural commonsense
@@ -197,11 +197,17 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 **Long context**
 - **RULER** (metric + prompts)
 
+**Code / web generation**
+- **WebApp1K** (`extended|webapp1k`) — test-driven React web-app generation: the model writes a component that must pass the task's Jest success *and* failure tests, scored by pass@1 via a real Jest runner. Needs a one-time Node/Jest setup (`src/lighteval/tasks/extended/webapp1k/jsenv/`); see that folder's README.
+
 ### Reasoning ("thinking") model support
 - Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget
 - `enable_thinking` option
+- Pass-through for arbitrary chat-template kwargs via `chat_template_kwargs` (e.g. `chat_template_kwargs={reasoning_effort:high}` for models like Bielik-11B-v3.1 that gate reasoning on `reasoning_effort` rather than `enable_thinking`)
 - Automatic detection of thinking models and their reasoning tags — `<think>…</think>` and Mistral `[THINK]…[/THINK]`
 - Robust stripping of reasoning traces (including models that prime the opening tag in the generation prompt)
+- Per-generation diagnostics reported automatically on every generative task: `truncation_rate` / `thinking_truncation_rate` (answer or reasoning hit its token budget) and `loop_rate` / `thinking_loop_rate` (answer or reasoning ends in a repetition loop)
+- Thinking is disabled automatically for non-generative tasks (multiple-choice and other loglikelihood/perplexity scoring): the generation prompt no longer primes an open `<think>`, so each candidate is scored as the answer (after an empty `<think></think>`) instead of as the start of the reasoning
 
 ### LLM-as-judge improvements
 - **Run the judge fully offline as a local (vLLM) model** — any Hugging Face model can be the judge, removing the hard dependency on an OpenAI/API judge. This is what makes it possible to use local safety judges such as Llama Guard 4, wildguard or Qwen in the safety benchmarks.
