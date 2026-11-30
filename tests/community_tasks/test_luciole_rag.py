@@ -437,12 +437,13 @@ def test_source_rows_are_refused():
 
 
 def test_every_subset_has_a_source():
-    assert set(luciole_rag.DATASET_SUBSETS) == set(luciole_rag.DATASET_SOURCES)
+    assert set(luciole_rag.DATASET_SUBSETS) == set(luciole_rag.DATASET_SOURCES) == set(luciole_rag.SOURCE_DATASETS)
     tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
     openrag = tasks["luciole_rag:openrag_bench"]
-    assert (openrag.hf_repo, openrag.hf_subset) == ("OpenLLM-France/OpenRAG-Bench", "luciole")
+    assert (openrag.hf_repo, openrag.hf_subset) == ("OpenLLM-France/Luciole_RAG_bench", "openrag_bench")
     assert openrag.hf_revision
     assert all(revision for _, _, revision in luciole_rag.DATASET_SOURCES.values())
+    assert all(revision for _, _, revision in luciole_rag.SOURCE_DATASETS.values())
 
 
 def test_convert_openrag_row():

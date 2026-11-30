@@ -114,8 +114,8 @@ from datasets import Dataset, load_dataset
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from community_tasks.luciole_rag import (  # noqa: E402
     DATASET_EVAL_SPLITS,
-    DATASET_SOURCES,
     DATASET_SUBSETS,
+    SOURCE_DATASETS,
     _extract_json,
     build_context,
     compute_answer_em,
@@ -647,7 +647,7 @@ def source_row(row: dict) -> dict:
 
 
 def build_subset(subset: str, args, judge: ContextJudge | None, jev: JevJudge | None) -> dict:
-    repo, config, revision = DATASET_SOURCES[subset]
+    repo, config, revision = SOURCE_DATASETS[subset]
     split = DATASET_EVAL_SPLITS.get(subset, "test")
     rows = load_dataset(repo, config, revision=revision, split=split)
     if args.limit:

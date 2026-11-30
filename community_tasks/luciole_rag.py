@@ -39,10 +39,13 @@ Tasks
 -----
 One ``luciole_rag:<subset>`` task per subset (``hotpotqa``,
 ``hotpot_native_french``, ``tatqa``, ``openrag_bench``).
-``openrag_bench`` is the ``reranked_gold`` split of OpenRAG Bench, read from
-the private ``luciole`` config of ``OpenLLM-France/OpenRAG-Bench`` (needs a
-Hugging Face token with access to the organization); its 83 natural
-unanswerables come on top of the synthetic ones. Each subset also has a
+All subsets are read from the private ``OpenLLM-France/Luciole_RAG_bench``
+(needs a Hugging Face token with access to the organization), built by
+``community_tasks/build_luciole_rag_eval.py`` from the source rows in
+``SOURCE_DATASETS``. ``openrag_bench`` is the ``reranked_gold`` split of
+OpenRAG Bench (``luciole`` config of the private
+``OpenLLM-France/OpenRAG-Bench``); its 83 natural unanswerables come on top
+of the synthetic ones. Each subset also has a
 ``luciole_rag:<subset>_generic`` variant whose refusal rule asks to say that
 the documents do not allow an answer and to invite the user to rephrase,
 instead of imposing an exact refusal phrase; it measures the decision to
@@ -133,8 +136,8 @@ Version 2 changes, compared with version 1:
   1 whatever score the judge gives, and a non-integer score drops the row;
 - subsets: ``hotpot_native_french`` and ``openrag_bench`` added,
   ``hotpotqa_fr``, ``piaf``, ``squad2_fr_pragnakalp`` and ``newsquadfr``
-  removed, every dataset pinned to a commit; ``<subset>_generic`` variants
-  added.
+  removed, all read from ``OpenLLM-France/Luciole_RAG_bench`` pinned to a
+  commit; ``<subset>_generic`` variants added.
 
 Scores are not directly comparable across versions; rerun both models under
 the same protocol/settings.
@@ -153,7 +156,8 @@ Read from the environment when the module is imported, except the row count:
 - ``LUCIOLE_RAG_STRIP_REASONING`` (default 1): strip ``<think>`` traces
   before scoring.
 - ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset from this repo
-  or directory (the builder's ``--output``), unpinned.
+  or directory (the builder's ``--output``), unpinned, instead of the
+  published build.
 - ``LUCIOLE_RAG_USE_JUDGE`` (default 0) and the judge variables: see Judge.
   The ``<subset>_generic`` variants have no refusal metric without it, and
   warn so.
@@ -847,7 +851,7 @@ def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "
     if "synthetic_unanswerable" not in line:
         raise ValueError(
             f"luciole_rag_prompt: row {row_id!r} has no synthetic_unanswerable column: read the "
-            "output of community_tasks/build_luciole_rag_eval.py (LUCIOLE_RAG_HF_REPO), not the source rows"
+            f"output of community_tasks/build_luciole_rag_eval.py ({BENCH_REPO}), not the source rows"
         )
     if len(retrieved) != len(titles):
         raise ValueError(
@@ -1436,23 +1440,26 @@ luciole_rag_refusal_judge = SampleLevelMetricGrouping(
 
 _ORG_REPO = "OpenLLM-France/Luciole_RAG_unformatted"
 _PERSONAL_REPO = "Mvanypersele/luciole_RAG"
-# Dataset commits the task reads, so that a later update of a dataset cannot
-# change the scores under the same task version.
+# Dataset commits read, so that a later update of a dataset cannot change the
+# scores under the same task version.
 _ORG_REVISION = "d14e8a535a963a2910f5ca59b23845924a1b4734"
 _PERSONAL_REVISION = "5c051d70aee38aceb590404dd85bfffc986d9d17"
-# Where each subset is published: (repo, config, revision). The subsets in
-# Luciole_RAG_unformatted are byte-identical copies of the personal repo's.
-# hotpot_native_french is not published there. openrag_bench mixes licenses, some non-commercial, so it
-# lives in the private OpenRAG-Bench repo, pinned to the commit that added it.
-# These are the source rows build_luciole_rag_eval.py reads; until its output is
-# published, the task reads a local build through LUCIOLE_RAG_HF_REPO.
-DATASET_SOURCES = {
+# Source rows build_luciole_rag_eval.py reads: (repo, config, revision). The
+# subsets in Luciole_RAG_unformatted are byte-identical copies of the personal
+# repo's; hotpot_native_french is not published there. openrag_bench mixes
+# licenses, some non-commercial, so it lives in the private OpenRAG-Bench repo.
+SOURCE_DATASETS = {
     "hotpotqa": (_ORG_REPO, "hotpotqa", _ORG_REVISION),
     "hotpot_native_french": (_PERSONAL_REPO, "hotpot_native_french", _PERSONAL_REVISION),
     "tatqa": (_ORG_REPO, "tatqa", _ORG_REVISION),
     "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "1ac3766a9f916cff04e4c739c070d06cb6b1e1eb"),
 }
-# Reads every subset from one repo instead, unpinned, e.g. a local build.
+# Rows the task reads: the builder's output, one config per subset, in a
+# private repo because openrag_bench holds non-commercial chunks.
+BENCH_REPO = "OpenLLM-France/Luciole_RAG_bench"
+_BENCH_REVISION = "d858cf5612ddc2f1eca49b63eb70976c2589c454"
+DATASET_SOURCES = {subset: (BENCH_REPO, subset, _BENCH_REVISION) for subset in SOURCE_DATASETS}
+# Reads every subset from another build instead, unpinned, e.g. a local one.
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
 
 DATASET_SUBSETS = [
