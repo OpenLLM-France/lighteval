@@ -26,7 +26,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from community_tasks import luciole_rag
+from community_tasks import luciole_rag_v2 as luciole_rag
 from lighteval.utils.utils import as_list
 
 
@@ -497,7 +497,7 @@ def test_required_index_flows_to_the_doc(monkeypatch):
 def test_every_subset_has_a_source():
     assert set(luciole_rag.DATASET_SUBSETS) == set(luciole_rag.DATASET_SOURCES) == set(luciole_rag.SOURCE_DATASETS)
     tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
-    openrag = tasks["luciole_rag:openrag_bench"]
+    openrag = tasks["luciole_rag_v2:openrag_bench"]
     assert (openrag.hf_repo, openrag.hf_subset) == ("OpenLLM-France/Luciole_RAG_bench", "openrag_bench")
     assert openrag.hf_revision
     assert all(revision for _, _, revision in luciole_rag.DATASET_SOURCES.values())
@@ -544,12 +544,22 @@ def test_generic_variants_have_no_refusal_format_metrics():
     tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
     # metric_name is a list for grouped metrics but a plain string for single ones,
     # such as the truncation/loop metrics lighteval adds to every generative task.
-    strict_names = [n for m in tasks["luciole_rag:tatqa"].metrics for n in as_list(m.metric_name)]
-    generic_names = [n for m in tasks["luciole_rag:tatqa_generic"].metrics for n in as_list(m.metric_name)]
+    strict_names = [n for m in tasks["luciole_rag_v2:tatqa"].metrics for n in as_list(m.metric_name)]
+    generic_names = [n for m in tasks["luciole_rag_v2:tatqa_generic"].metrics for n in as_list(m.metric_name)]
     assert "refusal_format_compliance" in strict_names
     assert not set(luciole_rag._REFUSAL_FORMAT_METRIC_NAMES) & set(generic_names)
     doc = SimpleNamespace(specific={"is_unanswerable": True})
     response = SimpleNamespace(final_text=[luciole_rag.REFUSAL_PHRASE["en"]])
-    generic_rag_metric = tasks["luciole_rag:tatqa_generic"].metrics[0]
+    generic_rag_metric = tasks["luciole_rag_v2:tatqa_generic"].metrics[0]
     computed = generic_rag_metric.sample_level_fn.compute(response, doc)
     assert set(computed) == set(as_list(generic_rag_metric.metric_name))
+
+
+def test_v1_and_v2_coexist_in_the_registry():
+    from lighteval.tasks.registry import Registry
+
+    registry = Registry(tasks="community|luciole_rag:hotpotqa|0,community|luciole_rag_v2:hotpotqa|0")
+    configs = {name: cfgs[0] for name, cfgs in registry.task_to_configs.items()}
+    v1, v2 = configs["community|luciole_rag:hotpotqa"], configs["community|luciole_rag_v2:hotpotqa"]
+    assert (v1.version, v2.version) == (1, 2)
+    assert v2.hf_repo == "OpenLLM-France/Luciole_RAG_bench" != v1.hf_repo

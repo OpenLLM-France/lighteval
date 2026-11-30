@@ -20,9 +20,9 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Build the luciole_rag evaluation splits, synthetic unanswerables included.
+"""Build the luciole_rag_v2 evaluation splits, synthetic unanswerables included.
 
-``luciole_rag`` reads its rows as they are: the synthetic unanswerables are
+``luciole_rag_v2`` reads its rows as they are: the synthetic unanswerables are
 built here once, checked, and published as a versioned dataset, instead of
 being rebuilt by the prompt function at every evaluation.
 
@@ -112,7 +112,7 @@ from datasets import Dataset, load_dataset
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from community_tasks.luciole_rag import (  # noqa: E402
+from community_tasks.luciole_rag_v2 import (  # noqa: E402
     DATASET_EVAL_SPLITS,
     DATASET_SUBSETS,
     SOURCE_DATASETS,

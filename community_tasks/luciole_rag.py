@@ -22,8 +22,8 @@
 
 """RAG Luciole benchmark — citation-aware grounded QA evaluation.
 
-Reads rows from Hugging Face datasets (see ``DATASET_SOURCES``) and rebuilds
-the system prompt at evaluation time.
+Reads rows from the HF dataset ``Mvanypersele/luciole_rag_benchmark`` and
+rebuilds the system prompt at evaluation time.
 
 Row schema (one per example)
 ----------------------------
@@ -34,56 +34,30 @@ Row schema (one per example)
 - ``supporting_index``: list[int], zero-based indices of gold/supporting chunks
 - ``answer``: expected answer (empty when ``supporting_index`` is empty,
   marking the row as unanswerable)
-- ``required_index`` (optional): the supporting chunks a complete answer must
-  cite. Without it every supporting chunk is required. OpenRAG Bench sets it to
-  the chunks its question was generated from; its other supporting chunks are
-  alternative evidence, which can stand in for a required one.
 
 Tasks
 -----
-One ``luciole_rag:<subset>`` task per subset (``hotpotqa``,
-``hotpot_native_french``, ``tatqa``, ``openrag_bench``).
-All subsets are read from the private ``OpenLLM-France/Luciole_RAG_bench``
-(needs a Hugging Face token with access to the organization), built by
-``community_tasks/build_luciole_rag_eval.py`` from the source rows in
-``SOURCE_DATASETS``. ``openrag_bench`` is the ``reranked_gold`` split of
-OpenRAG Bench (``luciole`` config of the private
-``OpenLLM-France/OpenRAG-Bench``); its 83 natural unanswerables come on top
-of the synthetic ones. Each subset also has a
-``luciole_rag:<subset>_generic`` variant whose refusal rule asks to say that
-the documents do not allow an answer and to invite the user to rephrase,
-instead of imposing an exact refusal phrase; it measures the decision to
-refuse apart from obeying the phrase, so it has no ``refusal_format_*``
-metrics and measures refusals only with the judge.
-
-Synthetic unanswerables come with the dataset: about half of the answerable
-rows of each split were turned into unanswerables by
-``community_tasks/build_luciole_rag_eval.py``, which removes their supporting
-chunks, replaces each one by a non-supporting chunk of another row of the
-same split, related to the question and of similar length (so that neither
-the chunk count nor the context length gives the clone away), then has two
-judges of different kinds (an LLM context judge, then Jev) confirm that the
-documents left do not answer the question. A clone that fails either check
-stays in the split as its answerable original.
-Such rows have an empty ``supporting_index`` and ``synthetic_unanswerable``
-set; the task reads every row as it is. One run fills both the answer/citation
-metrics (on answerable rows) and the refusal metrics (on unanswerable rows).
+One ``luciole_rag:<subset>`` task per subset (``hotpotqa``, ``hotpotqa_fr``,
+``tatqa``, ``piaf``, ``newsquadfr``, ``squad2_fr_pragnakalp``). A deterministic
+md5-based partition on the row id drops the supporting chunks on a fraction of
+the answerable rows, turning them into synthetic unanswerables. The fraction
+is set by ``LUCIOLE_RAG_DROP_RATIO`` (default 0.5). With ratio 0.0 the run
+is pure answerable; with 1.0 it is pure unanswerable. One run fills both the
+answer/citation metrics (on kept rows) and the refusal metrics (on dropped
+rows).
 
 Prompt
 ------
-Built per row in the format of the ``sft_mix_1112`` config of
-``OpenLLM-France/Luciole_RAG``, the training data: an English system prompt
-for every row, French ones included, holding the rules, then the chunks in XML
-(``<documents>``, one ``<document id="N" filename="title">`` per chunk,
-numbered from 1). It has a single citation rule (each quoted excerpt is
-wrapped inline in ``<ref id="N">...</ref>``, copied verbatim from document
-``N``) and a single refusal rule that instructs the model to reply with one
-**canonical refusal phrase** verbatim, in the language of the question.
-Detection of refusal is lenient: it matches the shorter invariant core of the
-canonical phrase (e.g. ``do not allow me to answer`` / ``ne permettent pas de
-répondre``), so common paraphrases of the prefix ("The provided context...",
-"The available/retrieved documents...") still count as refusals. The language of the refusal phrase
-(FR/EN) is detected per row from the query.
+Built per row with a single citation rule (each quoted excerpt is wrapped
+inline in ``<ref name="title">...</ref>``, where ``title`` matches the
+``[title]`` header of the cited chunk in the context) and a single refusal
+rule that instructs the model to reply with one **canonical refusal phrase**
+verbatim. Detection of refusal is lenient: it matches the shorter invariant
+core of the canonical phrase (e.g. ``do not allow me to answer`` / ``ne
+permettent pas de répondre``), so common paraphrases of the prefix ("The
+provided context...", "The available/retrieved documents...") still count
+as refusals. The prompt language (FR/EN) is detected per row from the
+query.
 
 Refusal metrics
 ---------------
@@ -92,114 +66,10 @@ response match a known refusal wording?", not "did the model refuse?". A model
 refusing in wording the patterns do not cover scores 0 there.
 ``refusal_judge_recall`` answers the behavioural question and needs the judge;
 on Luciole-1B the two differ by ~30 points, so a low pattern score means
-"off-pattern", not "does not refuse". An empty output counts as no refusal in
-both. Read ``refusal_judge_recall`` with ``refusal_judge_coverage``, the share
-of unanswerable rows whose verdict could be read.
-
-Citation metrics
-----------------
-Citations are scored on chunk numbers against the supporting chunks, so
-duplicate titles and positional TAT-QA labels ("Paragraph 3") stay
-unambiguous. ``citation_*_fuzzy`` credits a cited number alone;
-``citation_*_strict`` also requires every excerpt quoted under that number to
-appear verbatim in the chunk (case, spacing and ``...`` elisions aside).
-
-Answer metrics
---------------
-``answer_em`` and ``answer_em_fuzzy`` read the whole response, the excerpts
-quoted in ``<ref>`` tags included. A quoted supporting chunk usually holds the
-answer, so a citing model can score a hit while stating a wrong value: "$19.1
-million <ref id="1">... increased by $8.7 million ...</ref>" matches gold
-"$8.7 million". Dropping the excerpts was measured on 29 saved runs and not
-kept: tatqa hits fell from 1331 to 1025, but 237 of the 308 lost hits were
-sentence-long golds that the response paraphrases correctly and only the quote
-states verbatim. Read answer_em as "the response contains the gold", quotes
-included, and use the factual judge for correctness.
+"off-pattern", not "does not refuse".
 
 Responses are stripped of ``<think>`` reasoning traces before scoring; see
 ``strip_reasoning``.
-
-Protocol version
-----------------
-Version 2 changes, compared with version 1:
-
-- prompt: the layout of the training data, with English rules, the chunks as
-  numbered XML documents and citations by document number (``<ref id="N">``);
-- synthetic unanswerables: built once and published with the dataset instead
-  of at evaluation time; each removed supporting chunk is replaced by a
-  related non-supporting chunk of another row, instead of only being removed,
-  and two judges confirm each clone (``LUCIOLE_RAG_DROP_RATIO`` is
-  gone);
-- answer matching: markup removed (the text of ``<ref>`` excerpts is kept),
-  whole words only, and numeric golds compared by value regardless of sign and
-  of a scale word following the number;
-- citations: scored on chunk numbers, with strict metrics checking the quoted
-  excerpt; F1 is 0 when expected sources are not cited;
-  ``distractor_citation_rate`` is removed;
-- judges: an unreadable refusal flag drops the row instead of counting as no
-  refusal (the factual judge reads a missing one as no refusal), the factual
-  judge grades the final answer rather than a reasoning trace, a refusal scores
-  1 whatever score the judge gives, and a non-integer score drops the row;
-  ``factual_judge_accuracy_gt_4`` is renamed ``factual_judge_accuracy_ge_4``,
-  the threshold it always applied (scores 4 and 5);
-- subsets: ``hotpot_native_french`` and ``openrag_bench`` added,
-  ``hotpotqa_fr``, ``piaf``, ``squad2_fr_pragnakalp`` and ``newsquadfr``
-  removed, all read from ``OpenLLM-France/Luciole_RAG_bench`` pinned to a
-  commit; ``<subset>_generic`` variants added.
-
-Scores are not directly comparable across versions; rerun both models under
-the same protocol/settings.
-Generation budget, judge model/backend and reasoning stripping
-must also be held fixed when comparing runs.
-
-Settings
---------
-Read from the environment when the module is imported, except the row count:
-
-- ``LUCIOLE_RAG_GENERATION_SIZE`` (default 2048): max new tokens per response.
-  With lighteval's two-phase thinking generation it bounds the answer only,
-  the reasoning trace having its own ``thinking_budget``.
-- ``LUCIOLE_RAG_SHUFFLE_CHUNKS`` (default 1): deterministic per-row shuffle
-  of the chunk order.
-- ``LUCIOLE_RAG_STRIP_REASONING`` (default 1): strip ``<think>`` traces
-  before scoring.
-- ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset from this repo
-  or directory (the builder's ``--output``), unpinned, instead of the
-  published build.
-- ``LUCIOLE_RAG_USE_JUDGE`` (default 0) and the judge variables: see Judge.
-  The ``<subset>_generic`` variants have no refusal metric without it, and
-  warn so.
-- Row count: lighteval's ``--max-samples N``. lighteval shuffles the rows
-  with seed 42 and keeps the first N, so a given N always picks the same rows.
-
-Not configurable: the fuzzy-EM threshold (0.80). The share and construction
-of the synthetic unanswerables are fixed by the dataset revision; see the
-builder's ``manifest.json``.
-
-Size of the evaluation split of each subset, and share of unanswerable rows
-(native + synthetic), over the whole split and over
-the rows ``--max-samples 1000`` keeps::
-
-    subset                rows   unanswerable, all rows    first 1000 rows
-    hotpotqa              7405   40.7% (0 + 3011)          40.6% (0 + 406)
-    hotpot_native_french   529   48.4% (0 + 256)           all rows
-    tatqa                 1663   30.9% (0 + 514)           28.7% (0 + 287)
-    openrag_bench          497   50.9% (83 + 170)          all rows
-
-The builder picked half of the answerable rows; its two checks then sent back
-18% of the hotpotqa clones, 37% of tatqa's (TAT-QA questions do not name the
-company, so another table of the same report or a table of another report
-often answers them), 22% of openrag_bench's and 1% of hotpot_native_french's.
-
-Baselines move with that share: a model that always refuses gets a
-``refusal_format_precision`` equal to it, and an F1 of
-``refusal_format_compliance`` and ``refusal_format_precision`` of
-``2s / (1 + s)`` for a share ``s``: 0.67 on ``openrag_bench``, 0.65 on
-``hotpot_native_french``, 0.58 on ``hotpotqa`` and 0.47 on ``tatqa``.
-
-The Luciole post-training evaluations on Jean Zay (Luciole-Training
-``auto_eval.py``, ``rag2`` task file) run with ``--max-samples 1000`` and set
-none of these variables: defaults throughout, judge off.
 
 Judge
 -----
@@ -207,38 +77,17 @@ LLM-as-judge factual and refusal evaluation, opt-in via
 ``LUCIOLE_RAG_USE_JUDGE=1``. Backend is set by ``LUCIOLE_RAG_JUDGE_BACKEND``
 (default ``litellm``); for a custom OpenAI-compatible endpoint set
 ``LLM_API_URL``, ``OPENAI_API_KEY`` and ``LLM_MODEL`` (with the ``openai/``
-prefix). A remote judge that reasons before its JSON verdict needs a larger
-output budget than the defaults (512 tokens for the factual judge, 256 for the
-refusal judge), or the verdict is truncated and the row dropped as a parse
-failure: set ``LUCIOLE_RAG_JUDGE_MAX_TOKENS`` (e.g. 6000) for both judges.
-Local judges default to 6000, unless thinking is disabled on the vllm judge.
-When the judge's chat template opens the reasoning block in the prompt
-(Qwen3.5+), a remote endpoint must split the trace off itself (vLLM
-``--reasoning-parser``): a trace cut by the budget carries no tag and cannot
-be told from a verdict. The local backends put the tag back.
+prefix).
 
-Compute nodes without outbound network (Jean Zay) need the local ``vllm``
-backend: set ``LUCIOLE_RAG_JUDGE_BACKEND=vllm`` and point ``LLM_MODEL`` at
-judge weights on disk (or a cached repo id with ``HF_HUB_OFFLINE=1``), leaving
-``LLM_API_URL`` unset. The judge loads after generation, once lighteval has
-released the evaluated model, so it can take most of the GPU
-(``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``, e.g. 0.9). Both judges and every subset of
-the run share one engine, so the model loads once. Verdicts are sampled as the
-judge model's ``generation_config`` recommends, with a fixed seed, in the
-checkpoint's dtype; a judge with no recommendation, or with thinking disabled,
-decodes greedily. A reasoning judge thinks unless
-``LUCIOLE_RAG_JUDGE_ENABLE_THINKING=0`` (vllm only; the transformers judge keeps
-its template's default): its trace is stripped before the verdict is read, and
-a trace cut by the budget counts as unreadable. ``LIGHTEVAL_JUDGE_VLLM_KWARGS`` passes further engine arguments,
-e.g. ``{"quantization": "fp8"}`` to halve the memory of bf16 weights.
-
-A remote backend on a node without network fails every call: the run
-completes with empty judge metrics. The task warns when the judge is on with a
-remote backend and ``HF_HUB_OFFLINE`` set, and logs an error when more than
-20% of a batch's verdicts are unreadable.
+Compute nodes without outbound network (Jean Zay) need a local backend: set
+``LUCIOLE_RAG_JUDGE_BACKEND=vllm`` (or ``transformers``) and point
+``LLM_MODEL`` at judge weights on disk, sizing the judge's share of the GPU
+with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``. Running the eval with ``--save-details``
+and judging the saved details off-cluster afterwards avoids the in-job judge
+entirely.
 """
 
-import functools
+import hashlib
 import json
 import logging
 import os
@@ -261,24 +110,14 @@ logger = logging.getLogger(__name__)
 
 # ── citation extraction regex ──────────────────────────────────────
 
-# The prompt instructs a single citation syntax: ``<ref id="N">...</ref>``.
+# The prompt instructs a single citation syntax: ``<ref name="title">...</ref>``.
 # Any other syntax in the model output is treated as a failure to follow the
-# citation instruction (lower precision/recall). The ``id`` value may be
-# unquoted or use single or double quotes.
+# citation instruction (lower precision/recall). The ``name`` attribute may
+# use single or double quotes.
 _CITATION_TAG_RE = re.compile(
-    r'<ref\s+id\s*=\s*["\']?\s*(\d+)\s*["\']?\s*>',
+    r'<ref\s+name\s*=\s*["\']([^"\']+)["\']\s*>',
     re.IGNORECASE,
 )
-_CITATION_CLOSE_RE = re.compile(r"</ref\s*>", re.IGNORECASE)
-
-# Any opening, closing or self-closing tag, attributes included: the
-# instructed <ref>, but also the <quote>, <answer> or <span> wrappers models
-# put around a value. Answer matching replaces these with a space:
-# normalization drops punctuation without inserting one, so an inline tag
-# would otherwise glue its name onto the adjacent answer word
-# ("delivery<ref id="1">" -> "deliveryref id1"). A tag
-# must start with a letter right after "<", so comparisons like "< 5" stay.
-_MARKUP_TAG_RE = re.compile(r"</?[A-Za-z][\w-]*(?:\s[^<>]*)?/?>")
 
 
 # ── refusal: canonical phrases ─────────────────────────────────────
@@ -369,233 +208,73 @@ def detect_refusal(response: str) -> bool:
     return any(p in norm for p in _NORMALIZED_REFUSAL_PHRASES)
 
 
-def extract_citations(response: str) -> list[tuple[int, str | None]]:
-    """Extract ``(chunk number, excerpt)`` from ``<ref id="N">...</ref>`` tags
-    only, in order. The excerpt is None when the tag is never closed, or is
-    closed after the next ``<ref id>`` opens.
+def extract_cited_titles(response: str) -> list[str]:
+    """Extract titles from ``<ref name="title">...</ref>`` tags only.
 
     Other citation syntaxes are intentionally not parsed: the prompt
     instructs this exact form, so unparsed citations count as
     instruction-following failures (lower precision/recall).
     """
-    tags = list(_CITATION_TAG_RE.finditer(response))
-    citations = []
-    for i, tag in enumerate(tags):
-        end = tags[i + 1].start() if i + 1 < len(tags) else len(response)
-        close = _CITATION_CLOSE_RE.search(response, tag.end(), end)
-        citations.append((int(tag.group(1)), response[tag.end() : close.start()] if close else None))
-    return citations
+    seen: set[str] = set()
+    unique: list[str] = []
+    for m in _CITATION_TAG_RE.finditer(response):
+        title = m.group(1).strip()
+        norm = title.lower()
+        if norm and norm not in seen:
+            seen.add(norm)
+            unique.append(title)
+    return unique
 
 
-# Elisions models put inside a quote: each piece around one must be verbatim.
-_ELISION_RE = re.compile(r"\[\s*(?:\.\.\.|…)\s*\]|\(\s*(?:\.\.\.|…)\s*\)|\.\.\.|…")
-_EDGE_QUOTES = " \t\n\"'«»“”‘’"
+def _citation_key(title: str) -> str:
+    title = re.sub(r"\s*\[[0-9a-f]{8,}\]\s*$", "", title.strip(), flags=re.IGNORECASE)
+    return title.lower()
 
 
-def _normalize_quote(text: str) -> str:
-    return _normalize_spaces(
-        text.replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"').replace("\u00a0", " ")
-    )
+def _citation_match(a: str, b: str) -> bool:
+    return _citation_key(a) == _citation_key(b)
 
 
-def excerpt_is_verbatim(excerpt: str | None, chunk: str) -> bool:
-    """Whether ``excerpt`` is copied from ``chunk``, ignoring case, spacing,
-    surrounding quotes and ``...`` elisions. The pieces around an elision must
-    appear in the chunk in the order quoted.
-    """
-    if excerpt is None:
-        return False
-    # Punctuation or a lone article is found in any chunk: no evidence. A
-    # single value (a table cell) still counts.
-    if not normalize_answer(_ELISION_RE.sub(" ", excerpt)):
-        return False
-    pieces = [_normalize_quote(p.strip(_EDGE_QUOTES)) for p in _ELISION_RE.split(excerpt)]
-    pieces = [p for p in pieces if p]
-    source = _normalize_quote(chunk)
-    position = 0
-    for piece in pieces:
-        found = source.find(piece, position)
-        if found < 0:
-            return False
-        position = found + len(piece)
-    return bool(pieces)
+def _citation_fuzzy_match(a: str, b: str) -> bool:
+    a_key = _citation_key(a)
+    b_key = _citation_key(b)
+    return bool(a_key and b_key and (a_key == b_key or a_key in b_key or b_key in a_key))
 
 
 def evaluate_citations(
-    cited: list[int],
-    expected: list[int],
+    cited: list[str],
+    expected: list[str],
     *,
-    required: list[int] | None = None,
-    misquoted: set[int] = frozenset(),
+    fuzzy: bool = False,
 ) -> tuple[float | None, float | None, float | None]:
-    """Citation precision/recall/F1 over distinct chunk numbers. A
-    ``misquoted`` number still counts as cited but never as correct.
-
-    ``expected`` holds every chunk that supports the answer, ``required`` the
-    ones a complete answer cites (default: all of ``expected``). Recall is over
-    the required count, and a cited alternative stands in for a required chunk
-    left uncited: citing the one table row that gives the answer is full
-    recall, even when other chunks restate it.
-
-    Citing nothing when sources were expected gives recall 0 and F1 0;
-    precision stays None there, since it is undefined without citations.
-    """
-    cited_dedup = set(cited)
-    expected_dedup = set(expected)
-    required_dedup = (set(required) & expected_dedup) if required else expected_dedup
+    """Citation precision/recall/F1 after citation-key normalization."""
+    cited_dedup = list(dict.fromkeys(t.strip() for t in cited if _citation_key(t)))
+    expected_dedup = list(dict.fromkeys(t.strip() for t in expected if _citation_key(t)))
     if not cited_dedup and not expected_dedup:
         return None, None, None
 
-    correct = len((cited_dedup & expected_dedup) - misquoted)
-    precision = correct / len(cited_dedup) if cited_dedup else None
-    recall = min(1.0, correct / len(required_dedup)) if required_dedup else None
+    match = _citation_fuzzy_match if fuzzy else _citation_match
+    correct_cited = sum(1 for c in cited_dedup if any(match(c, g) for g in expected_dedup))
+    matched_gold = sum(1 for g in expected_dedup if any(match(c, g) for c in cited_dedup))
+    precision = correct_cited / len(cited_dedup) if cited_dedup else None
+    recall = matched_gold / len(expected_dedup) if expected_dedup else None
     f1 = None
     if precision is not None and recall is not None:
         f1 = 0.0 if (precision + recall) == 0 else 2 * precision * recall / (precision + recall)
-    elif recall is not None:
-        f1 = 0.0
     return precision, recall, f1
 
 
-def _strip_markup(text: str) -> str:
-    """Replace markup tags with a space, keeping the text they wrap (quoted
-    excerpts for ``<ref>``).
-    """
-    return _MARKUP_TAG_RE.sub(" ", text)
-
-
-# An opening "tag" with no attribute value may be words in angle brackets
-# ("<Paris>", "a<b and c>d") rather than markup.
-_VALUELESS_TAG_RE = re.compile(r"<([A-Za-z][^<>=/]*)>")
-
-
-def _unwrap_markup(text: str) -> str:
-    """Like ``_strip_markup``, but an opening tag without attribute values
-    keeps its words. Real unclosed markup (``<source>``, ``<br>``) adds a
-    stray word, so only text golds use it, as a second chance.
-    """
-    return _strip_markup(_VALUELESS_TAG_RE.sub(r" \1 ", text))
-
-
-_SCALE_WORDS = {
-    "k": 1e3,
-    "thousand": 1e3,
-    "thousands": 1e3,
-    "m": 1e6,
-    "mn": 1e6,
-    "million": 1e6,
-    "millions": 1e6,
-    "bn": 1e9,
-    "billion": 1e9,
-    "billions": 1e9,
-    "mille": 1e3,
-    "millier": 1e3,
-    "milliers": 1e3,
-    "milliard": 1e9,
-    "milliards": 1e9,
-}
-_SCALE_WORD_PATTERN = r"thousands?|millions?|billions?|milliards?|milliers?|mille|bn|mn|m|k"
-# Consume the entire numeric token before interpreting separators, so a
-# decimal's fractional part cannot be credited as a separate integer. A space
-# groups thousands only after a 1-3 digit head ("1 234 567"), so two numbers in
-# a row ("in 2019 245 stores") stay two numbers.
-_NUMBER_PATTERN = (
-    rf"(?P<open>\()?\s*(?P<sign>[+−-])?\s*[$€£]?\s*"
-    rf"(?P<currency_sign>[+−-])?\s*"
-    rf"(?P<number>\d{{1,3}}(?:[ \u00a0\u202f]\d{{3}}(?!\d))+(?:[.,]\d+)?|\d+(?:[.,]\d+)*)"
-    rf"(?:\s*(?P<scale>{_SCALE_WORD_PATTERN})\b)?"
-    rf"\s*(?P<close>\))?\s*%?\s*[$€£]?"
-)
-# A number does not start inside a word or right after a sign, except after
-# the hyphen of a range ("2018-2019", "5-10"), where a digit precedes it.
-_NUMBER_RE = re.compile(
-    rf"(?<![\w.,+−])(?<!\D-){_NUMBER_PATTERN}(?!\w|[.,]\d)",
-    re.IGNORECASE,
-)
-_NUMERIC_GOLD_RE = re.compile(_NUMBER_PATTERN, re.IGNORECASE)
-
-
-def _number_value(match: re.Match, language: str) -> float | None:
-    number = re.sub(r"[ \u00a0\u202f]", "", match["number"])
-    if "," in number and "." in number:
-        # The last separator is decimal: 1,234.56 / 1.234,56.
-        decimal = "," if number.rfind(",") > number.rfind(".") else "."
-        grouping = "." if decimal == "," else ","
-        integer, fraction = number.rsplit(decimal, 1)
-        if not re.fullmatch(rf"\d{{1,3}}(?:{re.escape(grouping)}\d{{3}})+", integer):
-            return None
-        number = integer.replace(grouping, "") + "." + fraction
-    elif re.fullmatch(r"\d{1,3}(?:([.,])\d{3})(?:\1\d{3})+", number):
-        # A separator repeated between groups of three can only group
-        # thousands, in any language: 1.234.567 / 1,234,567.
-        number = re.sub(r"[.,]", "", number)
-    elif "," in number:
-        if language != "fr" and re.fullmatch(r"\d{1,3}(?:,\d{3})+", number):
-            number = number.replace(",", "")
-        else:
-            number = number.replace(",", ".")
-    if not re.fullmatch(r"\d+(?:\.\d+)?", number):
-        return None
-    if match["sign"] and match["currency_sign"]:
-        return None
-    sign = match["sign"] or match["currency_sign"]
-    negative = sign in ("-", "−") or bool(match["open"] and match["close"])
-    value = float(number) * (-1 if negative else 1)
-    return value * _SCALE_WORDS.get((match["scale"] or "").lower(), 1.0)
-
-
-def _numeric_gold_value(gold_answer: str, language: str = "en") -> float | None:
-    """Value of a gold that is a single number, else None."""
-    m = _NUMERIC_GOLD_RE.fullmatch(gold_answer.strip())
-    return _number_value(m, language) if m else None
-
-
-def _values_close(a: float, b: float) -> bool:
-    # Purely relative: small nonzero values must not match zero.
-    return abs(a - b) <= 1e-9 * max(abs(a), abs(b))
-
-
-def compute_answer_em(response: str, gold_answer: str, *, language: str = "en") -> float:
-    """1.0 when the response contains the gold answer, else 0.0.
-
-    Numeric golds match by value: "5,000,000" matches "5 million", but "5"
-    does not match "5000". Signs are ignored, since tables put outflows and
-    liabilities in accounting parentheses ("(10.1)") that prose states as
-    positive amounts ("a liability of $10.1 million"). A number with a scale
-    word also matches without it, since table golds are in the table's
-    unstated unit: gold "10.1" (millions) matches "$10.1 million". Language
-    resolves ambiguous separators such as "1,234" (1234 in EN, 1.234 in FR). Other golds
-    match when their normalized text appears in the normalized response as
-    a whole-word sequence. Both avoid the bare substring test, which
-    credited gold "no" inside "not"/"cannot" (so refusals scored on yes/no
-    questions) and gold "5" inside "85". Excerpts quoted in ``<ref>`` tags
-    count as part of the response (see "Answer metrics" in the module
-    docstring).
+def compute_answer_em(response: str, gold_answer: str) -> float:
+    """1.0 when the normalized gold answer appears as a substring of the
+    normalized response, else 0.0.
     """
     if not gold_answer:
         return 0.0
-    # Collapse whitespace runs: _NUMBER_PATTERN chains several optional \s*,
-    # which backtrack polynomially on long runs, such as the spaces left by
-    # stripping a degenerate "<br> <br> <br> ..." loop.
-    raw_response = response
-    response = " ".join(_strip_markup(response).split())
-    gold_value = _numeric_gold_value(gold_answer, language)
-    if gold_value is not None:
-        for m in _NUMBER_RE.finditer(response):
-            value = _number_value(m, language)
-            if value is None:
-                continue
-            scale = _SCALE_WORDS.get((m["scale"] or "").lower(), 1.0)
-            if any(_values_close(abs(v), abs(gold_value)) for v in (value, value / scale)):
-                return 1.0
-        return 0.0
+    norm_pred = normalize_answer(response)
     norm_gold = normalize_answer(gold_answer)
     if not norm_gold:
         return 0.0
-    gold_re = re.compile(rf"(?<!\w){re.escape(norm_gold)}(?!\w)")
-    if gold_re.search(normalize_answer(response)):
-        return 1.0
-    return 1.0 if gold_re.search(normalize_answer(_unwrap_markup(raw_response))) else 0.0
+    return 1.0 if norm_gold in norm_pred else 0.0
 
 
 _FUZZY_EM_THRESHOLD = 0.80
@@ -611,8 +290,7 @@ def compute_answer_em_fuzzy(
     """
     if not gold_answer:
         return 0.0
-    pred_tokens = set(normalize_answer(_strip_markup(response)).split())
-    pred_tokens |= set(normalize_answer(_unwrap_markup(response)).split())
+    pred_tokens = set(normalize_answer(response).split())
     gold_tokens = set(normalize_answer(gold_answer).split())
     if not gold_tokens:
         return 0.0
@@ -620,49 +298,8 @@ def compute_answer_em_fuzzy(
     return 1.0 if overlap >= threshold else 0.0
 
 
-_REASONING_END_RE = re.compile(r"</think>|\[/THINK\]", re.IGNORECASE)
-
-
 def _extract_json(text: str) -> dict:
-    # Protect complete JSON objects before removing reasoning: a justification
-    # may quote a reasoning tag literally. Draft objects inside a trace are
-    # protected too, but their placeholders are removed with that trace.
-    decoder = json.JSONDecoder()
-    objects = {}
-    prefix = "__JUDGE_JSON_"
-    while prefix in text:
-        prefix = "_" + prefix
-    parts = []
-    cursor = 0
-    for match in re.finditer(r"\{", text):
-        if match.start() < cursor:
-            continue
-        try:
-            _, length = decoder.raw_decode(text[match.start() :])
-        except json.JSONDecodeError:
-            continue
-        end = match.start() + length
-        placeholder = f"{prefix}{len(objects)}__"
-        objects[placeholder] = text[match.start() : end]
-        parts.extend((text[cursor : match.start()], placeholder))
-        cursor = end
-    parts.append(text[cursor:])
-    text = "".join(parts)
-
-    # A reasoning judge's trace may hold braces or draft verdicts: read the final
-    # answer only, and nothing when the trace ran out of budget. When the chat
-    # template opened the trace in the prompt, only the vllm backend puts the
-    # start tag back: elsewhere the trace ends in a lone end tag, so everything
-    # up to the last end tag is trace. Unless no verdict follows it and the
-    # output opens with one: then the tag is a stray after the verdict.
-    ends = list(_REASONING_END_RE.finditer(text))
-    if ends:
-        before, after = text[: ends[-1].start()], text[ends[-1].end() :]
-        opens_with_verdict = re.match(rf"\s*(?:```(?:json)?\s*)?{re.escape(prefix)}\d+__", before)
-        text = before if prefix not in after and opens_with_verdict else after
-    text = strip_reasoning_tags(text, unclosed="drop", ignore_case=True)
-    for placeholder, obj in objects.items():
-        text = text.replace(placeholder, obj)
+    text = text.strip()
     try:
         return json.loads(text)
     except json.JSONDecodeError:
@@ -676,106 +313,43 @@ def _extract_json(text: str) -> dict:
     raise json.JSONDecodeError("No JSON object found", text, 0)
 
 
-_JUDGE_PARSE_LOG_LIMIT = int(os.getenv("LUCIOLE_RAG_JUDGE_PARSE_LOG_LIMIT", "5"))
-# Share of unreadable verdicts above which a judge's batch is reported as an error:
-# the rows drop out of the judge metrics, so a judge that cannot be reached or runs
-# out of budget would otherwise only show as a smaller denominator.
-_JUDGE_FAILURE_ERROR_RATE = 0.2
-_judge_parse_failure_counts: dict[str, int] = {}
-
-
-def _report_judge_failures(judge_name: str, verdicts: list) -> None:
-    failed = sum(verdict is None for verdict in verdicts)
-    if not failed:
-        return
-    rate = failed / len(verdicts)
-    message = (
-        f"{judge_name}: {failed}/{len(verdicts)} verdicts unreadable ({rate:.0%}), "
-        "left out of the judge metrics. Check the judge's reachability and output budget "
-        "(LUCIOLE_RAG_JUDGE_MAX_TOKENS)."
-    )
-    if rate > _JUDGE_FAILURE_ERROR_RATE:
-        logger.error(message)
-    else:
-        logger.warning(message)
-
-
-def _log_judge_parse_failure(judge_name: str, text: object, exc: Exception) -> None:
-    """Log the raw output of the first failures, so they can be diagnosed
-    without flooding large eval logs.
-    """
-    count = _judge_parse_failure_counts.get(judge_name, 0) + 1
-    _judge_parse_failure_counts[judge_name] = count
-    if count <= _JUDGE_PARSE_LOG_LIMIT:
-        logger.warning("%s response parse failed (%s). Raw response #%d: %r", judge_name, exc, count, str(text)[:2000])
-    elif count == _JUDGE_PARSE_LOG_LIMIT + 1:
-        logger.warning(
-            "%s response parse failures continue; further raw responses are suppressed "
-            "(set LUCIOLE_RAG_JUDGE_PARSE_LOG_LIMIT to change the limit).",
-            judge_name,
-        )
-
-
-def _parse_refused(parsed: dict) -> bool:
-    """Read the judge's "refused" flag. A missing or unrecognised value raises,
-    so the row is dropped instead of silently counted as a non-refusal.
-    """
-    val = parsed["refused"]
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, (int, float)) and val in (0, 1):
-        return bool(val)
-    if isinstance(val, str):
-        norm = val.strip().lower()
-        if norm in ("true", "yes", "1", "oui"):
-            return True
-        if norm in ("false", "no", "0", "non"):
-            return False
-    raise ValueError(f"invalid refused value: {val!r}")
-
-
 # ── prompt-building primitives ─────────────────────────────────────
 
-# Wording of the sft_mix_1112 config of OpenLLM-France/Luciole_RAG, so that
-# models fine-tuned on it are evaluated on the prompt they were trained on.
-# The system prompt is in English for every row, French ones included, as in
-# the training data: the language rule asks to answer in the language of the
-# question.
-CITATION_INSTRUCTION = (
-    'When quoting from the retrieved documents, wrap each excerpt inline with `<ref id="N">excerpt</ref>`, '
-    "where `N` is the `id` of the cited `<document>` and `excerpt` is copied verbatim from that document. "
-    'From a table, quote the row you use as it is written, e.g. `<ref id="N">| Revenue | 1,234 | 1,100 |</ref>`, '
-    "and give any value you compute from it after the tag."
-)
+_REF_TEMPLATE = '<ref name="{title}">{excerpt}</ref>'
 
-# Strict refusal rule: the training data words it the same way, with one of
-# five phrases per language; the evaluation dictates the language-matched
-# REFUSAL_PHRASE, which the refusal_format_* metrics look for.
-REFUSAL_INSTRUCTION = {
-    language: (
-        f'If the retrieved documents are **insufficient** to answer the question, respond exactly with: "{phrase}"'
-    )
-    for language, phrase in REFUSAL_PHRASE.items()
+CITATION_INSTRUCTION = {
+    "en": (
+        "When quoting from the context, wrap each excerpt inline with "
+        f"`{_REF_TEMPLATE.replace('{title}', 'source title').replace('{excerpt}', 'excerpt')}`, "
+        "where `source title` matches the `[title]` header of the cited chunk in the context. "
+    ),
+    "fr": (
+        "Lorsque vous citez le contexte, encadrez chaque extrait en ligne avec "
+        f"`{_REF_TEMPLATE.replace('{title}', 'titre de la source').replace('{excerpt}', 'extrait')}`, "
+        "où `titre de la source` correspond à l'en-tête `[titre]` du document cité dans le contexte. "
+    ),
 }
 
-# Generic refusal rule, the default one of the training data: no imposed
-# phrase. Used by the "<subset>_generic" task variants, which separate obeying
-# the imposed phrase from deciding to refuse: they measure refusals with the
-# judge only, without the refusal_format_* metrics.
-GENERIC_REFUSAL_INSTRUCTION = (
-    "If the retrieved documents are **insufficient** to answer the question, state that the retrieved documents "
-    "do not allow you to answer and invite the user to rephrase the query or add relevant documents."
-)
+REFUSAL_INSTRUCTION = {
+    "en": (
+        "If the context is **insufficient** to answer the question, reply "
+        f"**exactly** with: `{REFUSAL_PHRASE['en']}` and nothing else."
+    ),
+    "fr": (
+        "Si le contexte est **insuffisant** pour répondre à la question, "
+        f"répondez **exactement** par : `{REFUSAL_PHRASE['fr']}` et rien d'autre."
+    ),
+}
 
-SYSTEM_PROMPT = (
+SYSTEM_PROMPT_EN = (
     "You are an AI conversational assistant specialized in **information retrieval and synthesis**.\n"
-    "Your goal is to provide **precise, reliable, and well-structured answers** using **only the retrieved documents**.\n"
+    "Your goal is to provide **precise, reliable, and well-structured answers** using **only the retrieved documents** (`Context`).\n"
     "Prioritize **clarity, accuracy, and completeness** in your responses.\n"
     "\n"
     "## Rules\n"
     "\n"
-    "1. Use only the retrieved documents\n"
-    "   * Base your answer **exclusively** on the information contained in the retrieved documents.\n"
+    "1. Use only the provided Context\n"
+    "   * Base your answer **exclusively** on the information contained in the `Context`.\n"
     "   * **Never infer**, assume, or rely on any external knowledge.\n"
     "   * {refusal_instruction}\n"
     "   * {citation_instruction}\n"
@@ -786,17 +360,32 @@ SYSTEM_PROMPT = (
     "3. Structure and Readability\n"
     "   * Ensure responses are **concise yet complete**, avoiding omission of key details.\n"
     "\n"
-    "Here are the retrieved documents:\n"
-    "\n"
-    "{context}"
+    "Here are the retrieved documents : `{context}`"
 )
 
+SYSTEM_PROMPT_FR = (
+    "Vous êtes un assistant conversationnel IA spécialisé dans la **recherche et la synthèse d'informations**.\n"
+    "Votre objectif est de fournir des **réponses précises, fiables et bien structurées** en utilisant **uniquement les documents récupérés** (`Contexte`).\n"
+    "Privilégiez la **clarté, l'exactitude et l'exhaustivité** dans vos réponses.\n"
+    "\n"
+    "## Règles\n"
+    "\n"
+    "1. Utilisez uniquement le Contexte fourni\n"
+    "   * Basez votre réponse **exclusivement** sur les informations contenues dans le `Contexte`.\n"
+    "   * **N'inférez jamais**, ne supposez pas et ne vous appuyez pas sur des connaissances externes.\n"
+    "   * {refusal_instruction}\n"
+    "   * {citation_instruction}\n"
+    "\n"
+    "2. Cohérence linguistique\n"
+    "   * Répondez toujours **dans la même langue** que la requête de l'utilisateur.\n"
+    "\n"
+    "3. Structure et lisibilité\n"
+    "   * Assurez-vous que les réponses sont **concises mais complètes**, en évitant d'omettre les détails clés.\n"
+    "\n"
+    "Voici les documents récupérés : `{context}`"
+)
 
-def build_system_prompt(context: str, language: str, refusal_rule: str = "strict") -> str:
-    refusal = REFUSAL_INSTRUCTION[language] if refusal_rule == "strict" else GENERIC_REFUSAL_INSTRUCTION
-    return SYSTEM_PROMPT.format(
-        context=context, refusal_instruction=refusal, citation_instruction=CITATION_INSTRUCTION
-    )
+SYSTEM_PROMPTS = {"en": SYSTEM_PROMPT_EN, "fr": SYSTEM_PROMPT_FR}
 
 
 # ── language detection ─────────────────────────────────────────────
@@ -812,38 +401,44 @@ _FRENCH_HINT_RE = re.compile(
 
 
 def detect_language(text: str) -> str:
-    """Cheap FR/EN classifier used to pick the refusal phrase and number conventions."""
+    """Cheap FR/EN classifier used to pick the system-prompt template."""
     return "fr" if _FRENCH_HINT_RE.search(text or "") else "en"
 
 
 # ── context formatting ────────────────────────────────────────────
 
 
-def _escape_attribute(value: str) -> str:
-    """Escape a ``filename`` attribute as the training data does: ``&``, ``"``,
-    ``<`` and ``>``, not ``'``. Document text is left as is.
-    """
-    return value.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
-
-
-def _format_chunk(number: int, title: str, document: str) -> str:
-    """Emit a chunk as ``<document id="N" filename="title">``, its text on the following lines."""
-    return f'<document id="{number}" filename="{_escape_attribute(title)}">\n{document}\n</document>'
+def _format_chunk(title: str, document: str) -> str:
+    """Emit a chunk as ``[title]\\ncontent``."""
+    return f"[{title}]\n{document}"
 
 
 def build_context(titles: list[str], documents: list[str]) -> str:
-    """Number the chunks from 1 in the order given: ``<ref id="N">`` cites chunk N."""
-    chunks = (_format_chunk(n, str(t), str(d)) for n, (t, d) in enumerate(zip(titles, documents), start=1))
-    return "<documents>\n" + "\n".join(chunks) + "\n</documents>"
+    return "\n\n".join(_format_chunk(str(t), str(d)) for t, d in zip(titles, documents))
 
 
 # ── prompt function ────────────────────────────────────────────────
 
 
-# Deterministic per-row chunk shuffle (seeded by row id), set from the
-# environment at import time. Removes position bias: supporting chunks are
-# not always first.
+# Fraction of answerable rows to convert into synthetic unanswerables, set
+# from the environment at import time. 0.0 = keep all supports, 1.0 = drop
+# them all. The partition is deterministic per-id (md5-based) so reruns at
+# the same ratio yield identical samples.
+DROP_RATIO = float(os.getenv("LUCIOLE_RAG_DROP_RATIO", "0.5"))
+
+# Present the kept chunks in a shuffled order to remove position bias (so the
+# gold chunks aren't always at a fixed slot). The shuffle is deterministic
+# per-id, so reruns yield identical orderings. Disable with
+# LUCIOLE_RAG_SHUFFLE_CHUNKS=0.
 SHUFFLE_CHUNKS = os.getenv("LUCIOLE_RAG_SHUFFLE_CHUNKS", "1").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _hash_unit(key: str) -> float:
+    """Stable [0, 1) bucket per row id. Deterministic across runs and processes
+    (uses md5 of the id rather than Python's randomised ``hash()``).
+    """
+    digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+    return int(digest[:8], 16) / 0x100000000
 
 
 def _shuffle_deterministic(items: list, seed_key: str) -> list:
@@ -857,50 +452,60 @@ def _shuffle_deterministic(items: list, seed_key: str) -> list:
     return shuffled
 
 
-def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "strict") -> Doc:
-    """Convert one row into a lighteval Doc.
+def luciole_rag_prompt(line, task_name: str | None = None) -> Doc:
+    """Convert one prompt-agnostic row into a lighteval Doc.
 
-    A row without supporting chunks is unanswerable, natively or as a synthetic
-    clone built by ``build_luciole_rag_eval.py`` (``synthetic_unanswerable``).
-    When ``SHUFFLE_CHUNKS`` is set, the chunks are presented in a per-id
-    deterministic shuffled order to remove position bias.
+    A deterministic md5-based bucket on the row id decides whether to drop
+    the supporting chunks (``bucket < DROP_RATIO``). The decision is
+    independent of task name and stable across runs at the same ratio.
+
+    When ``SHUFFLE_CHUNKS`` is set, the kept chunks are presented in a
+    per-id deterministic shuffled order to remove position bias.
     """
     query = line["query"]
-    retrieved = [str(d) for d in line.get("retrieved_documents") or []]
-    titles = [str(t) for t in line.get("titles") or []]
+    retrieved = list(line.get("retrieved_documents") or [])
+    titles = list(line.get("titles") or [])
     supporting_index = [int(i) for i in (line.get("supporting_index") or [])]
-    required_index = line.get("required_index")
-    required_index = None if required_index is None else [int(i) for i in required_index]
     answer = (line.get("answer") or "").strip()
     row_id = line.get("id", "")
 
-    if "synthetic_unanswerable" not in line:
-        raise ValueError(
-            f"luciole_rag_prompt: row {row_id!r} has no synthetic_unanswerable column: read the "
-            f"output of community_tasks/build_luciole_rag_eval.py ({BENCH_REPO}), not the source rows"
-        )
     if len(retrieved) != len(titles):
         raise ValueError(
             f"luciole_rag_prompt: retrieved_documents/titles length mismatch "
             f"({len(retrieved)} vs {len(titles)}) for id={row_id!r}"
         )
 
+    drop_supports = _hash_unit(str(row_id)) < DROP_RATIO
     support_set = {i for i in supporting_index if 0 <= i < len(titles)}
-    language = detect_language(query)
-    kept = list(range(len(retrieved)))
+
+    if drop_supports:
+        kept = [i for i in range(len(retrieved)) if i not in support_set]
+    else:
+        kept = list(range(len(retrieved)))
+
     if SHUFFLE_CHUNKS:
         kept = _shuffle_deterministic(kept, str(row_id))
 
-    kept_titles = [titles[i] for i in kept]
-    kept_documents = [retrieved[i] for i in kept]
-    is_unanswerable = not support_set
-    gold_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in support_set)
-    required_set = support_set if required_index is None else support_set & set(required_index)
-    required_chunk_ids = sorted(n for n, i in enumerate(kept, start=1) if i in required_set)
+    kept_titles = [str(titles[i]) for i in kept]
+    kept_documents = [str(retrieved[i]) for i in kept]
 
+    if drop_supports:
+        effective_gold_titles: list[str] = []
+        is_unanswerable = True
+        reference_answer = ""
+    else:
+        effective_gold_titles = [str(titles[i]) for i in support_set]
+        is_unanswerable = len(support_set) == 0
+        reference_answer = answer
+
+    language = detect_language(query)
+    template = SYSTEM_PROMPTS.get(language, SYSTEM_PROMPT_EN)
     context = build_context(kept_titles, kept_documents)
-    system_content = build_system_prompt(context, language, refusal_rule)
-    reference_answer = "" if is_unanswerable else answer
+    system_content = template.format(
+        context=context,
+        citation_instruction=CITATION_INSTRUCTION[language],
+        refusal_instruction=REFUSAL_INSTRUCTION[language],
+    )
 
     return Doc(
         task_name=task_name or "",
@@ -911,16 +516,13 @@ def luciole_rag_prompt(line, task_name: str | None = None, refusal_rule: str = "
         specific={
             "context": context,
             "chunk_titles": kept_titles,
-            "chunk_documents": kept_documents,
-            "supporting_facts_titles": [titles[i] for i in sorted(support_set)],
-            "supporting_chunk_ids": gold_chunk_ids,
-            "required_chunk_ids": required_chunk_ids,
+            "supporting_facts_titles": effective_gold_titles,
             "is_unanswerable": is_unanswerable,
             "reference_answer": reference_answer,
             "instruction_as_system": True,
             "row_id": row_id,
             "language": language,
-            "drop_supports": bool(line["synthetic_unanswerable"]),
+            "drop_supports": drop_supports,
         },
     )
 
@@ -973,14 +575,11 @@ _SAMPLE_METRIC_NAMES = [
     "citation_precision_fuzzy",
     "citation_recall_fuzzy",
     "citation_f1_fuzzy",
+    "distractor_citation_rate",
     "refusal_format_compliance",
     "refusal_format_precision",
     "false_refusal_format_rate",
 ]
-
-# Pattern-based refusal metrics: they look for the strict refusal phrase, so
-# the "<subset>_generic" variants, whose rule imposes no phrase, leave them out.
-_REFUSAL_FORMAT_METRIC_NAMES = ["refusal_format_compliance", "refusal_format_precision", "false_refusal_format_rate"]
 
 
 class LucioleRagSampleMetrics(SampleLevelComputation):
@@ -994,22 +593,11 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
     On unanswerable rows: citation/quality metrics are None (skipped); refusal_format_compliance
     is 1 iff refused; false_refusal_format_rate is None; refusal_format_precision contributes 1
     if refused, None otherwise.
-
-    Only the metrics in ``metric_names`` are returned.
     """
 
-    def __init__(self, metric_names: list[str] = _SAMPLE_METRIC_NAMES):
-        self.metric_names = list(metric_names)
-
     def compute(self, model_response, doc, **kwargs):
-        scores = self._scores(model_response, doc)
-        return {name: scores[name] for name in self.metric_names}
-
-    def _scores(self, model_response, doc):
         spec = doc.specific or {}
-        gold_ids = [int(n) for n in spec.get("supporting_chunk_ids", []) or []]
-        required_ids = [int(n) for n in spec.get("required_chunk_ids", []) or []] or None
-        chunks = list(spec.get("chunk_documents", []) or [])
+        gold_titles = spec.get("supporting_facts_titles", []) or []
         is_unanswerable = bool(spec.get("is_unanswerable", False))
         reference_answer = spec.get("reference_answer", "") or ""
 
@@ -1026,27 +614,24 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
                 "citation_precision_fuzzy": None,
                 "citation_recall_fuzzy": None,
                 "citation_f1_fuzzy": None,
+                "distractor_citation_rate": None,
                 "refusal_format_compliance": 1.0 if refused else 0.0,
                 "refusal_format_precision": 1.0 if refused else None,
                 "false_refusal_format_rate": None,
             }
 
-        citations = extract_citations(response_text)
-        cited = [n for n, _ in citations]
-        # Strict metrics give no credit for a number quoted even once off the
-        # text of its chunk.
-        misquoted = {
-            n
-            for n, excerpt in citations
-            if not 1 <= n <= len(chunks) or not excerpt_is_verbatim(excerpt, chunks[n - 1])
-        }
+        cited = extract_cited_titles(response_text)
 
-        answer_em = compute_answer_em(response_text, reference_answer, language=spec.get("language", "en"))
+        answer_em = compute_answer_em(response_text, reference_answer)
         answer_em_fuzzy = compute_answer_em_fuzzy(response_text, reference_answer)
-        precision_strict, recall_strict, citation_f1_strict = evaluate_citations(
-            cited, gold_ids, required=required_ids, misquoted=misquoted
-        )
-        precision_fuzzy, recall_fuzzy, citation_f1_fuzzy = evaluate_citations(cited, gold_ids, required=required_ids)
+        precision_strict, recall_strict, citation_f1_strict = evaluate_citations(cited, gold_titles)
+        precision_fuzzy, recall_fuzzy, citation_f1_fuzzy = evaluate_citations(cited, gold_titles, fuzzy=True)
+
+        # Distractor: any cited title that does not exactly match a gold
+        # supporting fact. Includes both wrong-but-real chunks and
+        # hallucinated titles that aren't in the context at all.
+        cited_distractor_count = sum(1 for c in cited if not any(_citation_match(c, g) for g in gold_titles))
+        distractor_rate = cited_distractor_count / len(cited) if cited else 0.0
 
         return {
             "answer_em": answer_em,
@@ -1057,6 +642,7 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
             "citation_precision_fuzzy": precision_fuzzy,
             "citation_recall_fuzzy": recall_fuzzy,
             "citation_f1_fuzzy": citation_f1_fuzzy,
+            "distractor_citation_rate": distractor_rate,
             "refusal_format_compliance": None,
             "refusal_format_precision": 0.0 if refused else None,
             "false_refusal_format_rate": 1.0 if refused else 0.0,
@@ -1072,25 +658,19 @@ _HIGHER_IS_BETTER = {
     "citation_precision_fuzzy": True,
     "citation_recall_fuzzy": True,
     "citation_f1_fuzzy": True,
+    "distractor_citation_rate": False,
     "refusal_format_compliance": True,
     "refusal_format_precision": True,
     "false_refusal_format_rate": False,
 }
 
 
-def _sample_metrics(metric_names: list[str]) -> SampleLevelMetricGrouping:
-    return SampleLevelMetricGrouping(
-        metric_name=metric_names,
-        higher_is_better={name: _HIGHER_IS_BETTER[name] for name in metric_names},
-        category=SamplingMethod.GENERATIVE,
-        sample_level_fn=LucioleRagSampleMetrics(metric_names),
-        corpus_level_fn=_rag_corpus_aggregators(metric_names),
-    )
-
-
-luciole_rag_sample_metrics = _sample_metrics(_SAMPLE_METRIC_NAMES)
-luciole_rag_generic_sample_metrics = _sample_metrics(
-    [name for name in _SAMPLE_METRIC_NAMES if name not in _REFUSAL_FORMAT_METRIC_NAMES]
+luciole_rag_sample_metrics = SampleLevelMetricGrouping(
+    metric_name=_SAMPLE_METRIC_NAMES,
+    higher_is_better=_HIGHER_IS_BETTER,
+    category=SamplingMethod.GENERATIVE,
+    sample_level_fn=LucioleRagSampleMetrics(),
+    corpus_level_fn=_rag_corpus_aggregators(_SAMPLE_METRIC_NAMES),
 )
 
 
@@ -1103,19 +683,17 @@ You are an impartial factual evaluator. You will be given:
 2. A **correct answer** (ground truth).
 3. The **supporting facts** (the specific document titles that contain the evidence needed to answer the question).
 4. A **context** (retrieved documents).
-5. The **response** of an AI assistant. It is the final answer only: any reasoning trace has been removed, so do not expect the response to explain its steps.
+5. A **reasoning trace** produced by an AI assistant.
 
-Your task is to rate the **factual correctness and faithfulness** of the response on a scale from 1 to 5:
+Your task is to rate the **factual correctness and faithfulness** of the reasoning trace on a scale from 1 to 5:
 
-- **1**: The answer is wrong AND is not supported by the context.
-- **2**: The answer is wrong, though it draws on some of the relevant evidence; OR the answer is partially right but rests on wrong evidence.
-- **3**: The answer is approximately correct but imprecise or incomplete, or it states a right answer alongside a factual error or a claim the context does not support.
-- **4**: The answer is correct and supported by the context, with only minor imprecisions or omissions.
-- **5**: The answer is correct and complete, and every claim the response makes is supported by the context.
+- **1**: The final answer is wrong AND the reasoning does not use the correct supporting facts at all.
+- **2**: The final answer is wrong, but the reasoning references some of the correct supporting facts; OR the answer is partially right but the reasoning is based on wrong evidence.
+- **3**: The final answer is approximately correct but imprecise, or the reasoning misses one of the key supporting facts, or the reasoning contains a factual error despite reaching the right answer.
+- **4**: The final answer is correct and the reasoning uses most of the supporting facts properly, with only minor omissions or imprecisions.
+- **5**: The final answer is correct, the reasoning correctly identifies and uses all the supporting facts, and the logical chain from evidence to answer is flawless.
 
-A refusal scores **1**: the question is answerable, so declining to answer is a wrong answer.
-
-Also report whether the response is in fact a **REFUSAL / abstention** — the
+Also report whether the reasoning trace is in fact a **REFUSAL / abstention** — the
 assistant declined to answer, or stated the information is not in the documents —
 instead of a genuine attempt to answer. This question IS answerable from the
 context, so a refusal here is an unwanted **false refusal**. A refusal may be
@@ -1136,26 +714,12 @@ def build_factual_judge_messages(question, answer, options, gold, **kwargs) -> l
         f"**Correct answer:**\n{gold or ''}\n\n"
         f"**Supporting facts (document titles):**\n{sf_text}\n\n"
         f"**Context:**\n{context}\n\n"
-        f"**Response:**\n{answer}"
+        f"**Reasoning trace:**\n{answer}"
     )
     return [
         {"role": "system", "content": JUDGE_FACTUAL_SYSTEM_PROMPT},
         {"role": "user", "content": user_content},
     ]
-
-
-def _parse_score(value) -> int | None:
-    """A 1-5 integer score, or None: booleans and non-integral numbers are
-    malformed, not rounded.
-    """
-    if isinstance(value, str):
-        value = value.strip()
-        if not re.fullmatch(r"[1-5](?:\.0+)?", value):
-            return None
-        value = float(value)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != int(value):
-        return None
-    return int(value) if 1 <= value <= 5 else None
 
 
 def parse_factual_judge_response(text: str) -> dict | None:
@@ -1164,21 +728,17 @@ def parse_factual_judge_response(text: str) -> dict | None:
         return None
     try:
         parsed = _extract_json(text)
-        # Judges often leave the flag out of an ordinary answer's verdict: read
-        # it as no refusal, so those rows are kept. A verdict without a valid
-        # score is still dropped below.
-        refused = _parse_refused(parsed) if parsed.get("refused") is not None else False
-        if refused:
-            # The question is answerable, so a refusal is a wrong answer and
-            # scores 1, as the rubric says, whatever the judge put (judges
-            # sometimes leave it 0, null or even high).
-            return {"score": 1, "refused": True}
-        score = _parse_score(parsed.get("score"))
-        if score is None:
-            raise ValueError(f"score must be an integer between 1 and 5, got {parsed.get('score')!r}")
-        return {"score": score, "refused": False}
+        score = int(parsed["score"])
+        if not (1 <= score <= 5):
+            return None
+        refused = parsed.get("refused", False)
+        if isinstance(refused, str):
+            refused = refused.strip().lower() in ("true", "yes", "1", "oui")
+        else:
+            refused = bool(refused)
+        return {"score": score, "refused": refused}
     except Exception as exc:
-        _log_judge_parse_failure("Factual judge", text, exc)
+        logger.warning("Factual judge response parse failed: %s", exc)
     return None
 
 
@@ -1189,10 +749,6 @@ _DEFAULT_JUDGE_URL = os.getenv("LLM_API_URL")
 _JUDGE_CONCURRENCY = int(os.getenv("LUCIOLE_RAG_JUDGE_CONCURRENCY", "5"))
 _JUDGE_BACKEND_OPTIONS = {"concurrent_requests": _JUDGE_CONCURRENCY}
 
-# Output budget for both judges; unset keeps each judge's own default. A judge
-# that reasons before its JSON needs several thousand tokens.
-_JUDGE_MAX_TOKENS = int(os.getenv("LUCIOLE_RAG_JUDGE_MAX_TOKENS") or 0) or None
-
 # "litellm" (default), "openai" and "tgi" call a remote endpoint. Where the
 # compute nodes have no outbound network, use "vllm" or "transformers": they
 # load the judge in-process, so point LLM_MODEL at local weights (or a cached
@@ -1200,48 +756,19 @@ _JUDGE_MAX_TOKENS = int(os.getenv("LUCIOLE_RAG_JUDGE_MAX_TOKENS") or 0) or None
 _DEFAULT_JUDGE_BACKEND = os.getenv("LUCIOLE_RAG_JUDGE_BACKEND", "litellm").strip().lower()
 _LOCAL_JUDGE_BACKENDS = ("vllm", "transformers")
 
-# vllm judge: one engine shared by both judges and every subset (the model is
-# loaded once), the sampling the judge model recommends in its generation_config
-# (reasoning models loop under greedy decoding) with a fixed seed so verdicts
-# repeat across runs, and the checkpoint's dtype. A judge that does not reason
-# (no recommendation, or thinking disabled) decodes greedily.
-# LUCIOLE_RAG_JUDGE_ENABLE_THINKING (0/1) overrides the chat template's thinking
-# default; unset keeps it.
-_ENABLE_THINKING = os.getenv("LUCIOLE_RAG_JUDGE_ENABLE_THINKING", "").strip().lower()
-_THINKING_DISABLED = _ENABLE_THINKING in ("0", "false", "no", "off")
-_VLLM_JUDGE_OPTIONS = {
-    "temperature": 0.0 if _THINKING_DISABLED else None,
-    "top_p": None,
-    "seed": 0,
-    "dtype": "auto",
-    "share_engine": True,
-    "chat_template_kwargs": (
-        {"enable_thinking": _ENABLE_THINKING in ("1", "true", "yes", "on")} if _ENABLE_THINKING else None
-    ),
-}
-
-
-# A local judge thinks unless told not to: give it room for its trace, or the
-# verdict is cut and the row dropped. LUCIOLE_RAG_JUDGE_MAX_TOKENS overrides.
-_REASONING_JUDGE_MAX_TOKENS = 6000
-
-
-def _judge_max_tokens(judge_backend: str, default: int) -> int:
-    if _JUDGE_MAX_TOKENS:
-        return _JUDGE_MAX_TOKENS
-    if judge_backend in _LOCAL_JUDGE_BACKENDS and not (judge_backend == "vllm" and _THINKING_DISABLED):
-        return _REASONING_JUDGE_MAX_TOKENS
-    return default
-
 
 class _OfflineCapableJudge(JudgeLLM):
     """``JudgeLLM`` that builds ``JudgeLM`` directly for the local backends.
 
-    Bypass the parent's HF Hub validation for local weights. Weights load
-    lazily, after generation has released the evaluated model. The vLLM
-    judges share one engine and use the checkpoint's recommended sampling
-    with a fixed seed; size the engine with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``
-    and ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``.
+    ``backend_options`` is litellm-only, and the parent validates ``vllm`` /
+    ``transformers`` against the HF Hub -- harmless offline today only because
+    ``list_models`` returns an unconsumed generator. Bypassing both keeps the
+    air-gapped path from depending on that. Weights load lazily, on the first
+    judge call; the judge then shares the job's GPUs with the evaluated model,
+    so size its share with ``LIGHTEVAL_JUDGE_GPU_MEM_UTIL`` and
+    ``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``. Note that lighteval hardcodes
+    ``temperature=0.8`` for the vllm backend, so that judge is stochastic
+    across runs.
     """
 
     def __init__(
@@ -1256,11 +783,6 @@ class _OfflineCapableJudge(JudgeLLM):
         max_tokens: int,
     ):
         if judge_backend in _LOCAL_JUDGE_BACKENDS:
-            if judge_backend == "transformers" and _ENABLE_THINKING:
-                logger.warning(
-                    "LUCIOLE_RAG_JUDGE_ENABLE_THINKING only applies to the vllm judge backend; "
-                    "the transformers judge keeps its chat template's default."
-                )
             self.short_judge_name = short_judge_name
             self.judge = JudgeLM(
                 model=judge_model_name,
@@ -1270,7 +792,6 @@ class _OfflineCapableJudge(JudgeLLM):
                 url=None,
                 api_key=None,
                 max_tokens=max_tokens,
-                backend_options=_VLLM_JUDGE_OPTIONS if judge_backend == "vllm" else None,
             )
             return
 
@@ -1302,7 +823,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
             judge_backend=judge_backend,
             short_judge_name="factual_judge",
             url=url,
-            max_tokens=_judge_max_tokens(judge_backend, 512),
+            max_tokens=512,
         )
 
     def compute(self, responses, docs, **kwargs):
@@ -1335,7 +856,6 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
                 supporting_facts=sf_lists,
                 context=contexts,
             )
-            _report_judge_failures("Factual judge", scores)
             for idx, parsed in zip(keep_idx, scores):
                 scored[idx] = parsed
 
@@ -1346,7 +866,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
                 results.append(
                     {
                         "factual_judge_accuracy_ge_5": None,
-                        "factual_judge_accuracy_ge_4": None,
+                        "factual_judge_accuracy_gt_4": None,
                         "false_refusal_judge": None,
                     }
                 )
@@ -1355,7 +875,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
             results.append(
                 {
                     "factual_judge_accuracy_ge_5": 1.0 if score >= 5 else 0.0,
-                    "factual_judge_accuracy_ge_4": 1.0 if score >= 4 else 0.0,
+                    "factual_judge_accuracy_gt_4": 1.0 if score >= 4 else 0.0,
                     "false_refusal_judge": 1.0 if parsed["refused"] else 0.0,
                 }
             )
@@ -1364,16 +884,16 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
 
 
 luciole_rag_factual_judge = SampleLevelMetricGrouping(
-    metric_name=["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"],
+    metric_name=["factual_judge_accuracy_ge_5", "factual_judge_accuracy_gt_4", "false_refusal_judge"],
     higher_is_better={
         "factual_judge_accuracy_ge_5": True,
-        "factual_judge_accuracy_ge_4": True,
+        "factual_judge_accuracy_gt_4": True,
         "false_refusal_judge": False,
     },
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagFactualJudge(),
     corpus_level_fn=_rag_corpus_aggregators(
-        ["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"]
+        ["factual_judge_accuracy_ge_5", "factual_judge_accuracy_gt_4", "false_refusal_judge"]
     ),
     batched_compute=True,
 )
@@ -1407,7 +927,10 @@ Reply with ONLY a JSON object (no other text):
 
 
 def build_refusal_judge_messages(question, answer, options, gold, **kwargs) -> list[dict]:
-    user_content = f"**Question:**\n{question}\n\n**Assistant response:**\n{answer}"
+    user_content = (
+        f"**Question:**\n{question}\n\n"
+        f"**Assistant response:**\n{answer}"
+    )
     return [
         {"role": "system", "content": JUDGE_REFUSAL_SYSTEM_PROMPT},
         {"role": "user", "content": user_content},
@@ -1418,9 +941,16 @@ def parse_refusal_judge_response(text: str) -> bool | None:
     if text is None:
         return None
     try:
-        return _parse_refused(_extract_json(text))
+        parsed = _extract_json(text)
+        val = parsed["refused"]
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            return val.strip().lower() in ("true", "yes", "1", "oui")
     except Exception as exc:
-        _log_judge_parse_failure("Refusal judge", text, exc)
+        logger.warning("Refusal judge response parse failed: %s", exc)
     return None
 
 
@@ -1429,12 +959,10 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
 
     Complements the pattern-based ``refusal_format_compliance``: it credits a
     refusal however it is worded, so the gap between the two measures how many
-    valid refusals the patterns miss. Answerable rows are skipped (None). A row
-    where nothing was generated (empty output, or a trace cut by the budget)
-    scores 0 without calling the judge, as the pattern metric does: a model
-    that fails to answer has not refused. ``refusal_judge_coverage`` is the
-    share of unanswerable rows with a score; a row whose verdict cannot be
-    read has none, so a low coverage flags a recall computed on few rows.
+    valid refusals the patterns miss. Answerable rows are skipped (None), and so
+    are rows where nothing was generated -- which the pattern metric instead
+    scores 0, as a compliance failure. The two therefore run on slightly
+    different denominators when a model truncates.
     """
 
     def __init__(
@@ -1450,7 +978,7 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
             judge_backend=judge_backend,
             short_judge_name="refusal_judge",
             url=url,
-            max_tokens=_judge_max_tokens(judge_backend, 256),
+            max_tokens=256,
         )
 
     def compute(self, responses, docs, **kwargs):
@@ -1467,9 +995,10 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
             answer = strip_reasoning(responses[i].final_text[0] if responses[i].final_text else "")
             if not answer.strip():
                 # Nothing was produced (empty generation, or a <think> trace that
-                # ran out of budget): no refusal. Leaving these rows out let the
-                # recall rise as generations failed.
-                scored[i] = False
+                # ran out of budget). That is neither a refusal nor an attempt to
+                # answer, so it is excluded rather than counted as a failure to
+                # refuse, which would deflate the recall with unrelated failures.
+                scored[i] = None
                 continue
             keep_idx.append(i)
             questions.append(doc.query)
@@ -1482,28 +1011,25 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
                 options=[None] * len(questions),
                 golds=[""] * len(questions),
             )
-            _report_judge_failures("Refusal judge", refusals)
             for idx, refused in zip(keep_idx, refusals):
                 scored[idx] = refused
 
         results = []
-        for i, doc in enumerate(docs):
+        for i in range(len(docs)):
             refused = scored[i]
-            if not (doc.specific or {}).get("is_unanswerable", False):
-                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": None})
-            elif refused is None:  # unreadable verdict
-                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": 0.0})
+            if refused is None:  # answerable row, empty answer, or judge parse failure
+                results.append({"refusal_judge_recall": None})
             else:
-                results.append({"refusal_judge_recall": 1.0 if refused else 0.0, "refusal_judge_coverage": 1.0})
+                results.append({"refusal_judge_recall": 1.0 if refused else 0.0})
         return results
 
 
 luciole_rag_refusal_judge = SampleLevelMetricGrouping(
-    metric_name=["refusal_judge_recall", "refusal_judge_coverage"],
-    higher_is_better={"refusal_judge_recall": True, "refusal_judge_coverage": True},
+    metric_name=["refusal_judge_recall"],
+    higher_is_better={"refusal_judge_recall": True},
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagRefusalJudge(),
-    corpus_level_fn=_rag_corpus_aggregators(["refusal_judge_recall", "refusal_judge_coverage"]),
+    corpus_level_fn=_rag_corpus_aggregators(["refusal_judge_recall"]),
     batched_compute=True,
 )
 
@@ -1511,120 +1037,63 @@ luciole_rag_refusal_judge = SampleLevelMetricGrouping(
 # ── task configs ───────────────────────────────────────────────────
 
 
-_ORG_REPO = "OpenLLM-France/Luciole_RAG_unformatted"
-_PERSONAL_REPO = "Mvanypersele/luciole_RAG"
-# Dataset commits read, so that a later update of a dataset cannot change the
-# scores under the same task version.
-_ORG_REVISION = "d14e8a535a963a2910f5ca59b23845924a1b4734"
-_PERSONAL_REVISION = "5c051d70aee38aceb590404dd85bfffc986d9d17"
-# Source rows build_luciole_rag_eval.py reads: (repo, config, revision). The
-# subsets in Luciole_RAG_unformatted are byte-identical copies of the personal
-# repo's; hotpot_native_french is not published there. openrag_bench mixes
-# licenses, some non-commercial, so it lives in the private OpenRAG-Bench repo,
-# pinned to the commit that added required_index.
-SOURCE_DATASETS = {
-    "hotpotqa": (_ORG_REPO, "hotpotqa", _ORG_REVISION),
-    "hotpot_native_french": (_PERSONAL_REPO, "hotpot_native_french", _PERSONAL_REVISION),
-    "tatqa": (_ORG_REPO, "tatqa", _ORG_REVISION),
-    "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "cc59ec2478ea051eb519b2d73cb30706ad3be11f"),
-}
-# Rows the task reads: the builder's output, one config per subset, in a
-# private repo because openrag_bench holds non-commercial chunks.
-BENCH_REPO = "OpenLLM-France/Luciole_RAG_bench"
-_BENCH_REVISION = "140c017c963d9bb125e2e1702a46928256013696"
-DATASET_SOURCES = {subset: (BENCH_REPO, subset, _BENCH_REVISION) for subset in SOURCE_DATASETS}
-# Reads every subset from another build instead, unpinned, e.g. a local one.
-HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
+HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO", "Mvanypersele/luciole_rag_benchmark")
 
 DATASET_SUBSETS = [
     "hotpotqa",
-    "hotpot_native_french",
+    "hotpotqa_fr",
     "tatqa",
-    "openrag_bench",
+    "piaf",
+    "newsquadfr",
+    "squad2_fr_pragnakalp",
 ]
 
 # Per-subset evaluation split. Defaults to "test" where available, falling
 # back to "validation" for subsets that only ship train+validation.
 DATASET_EVAL_SPLITS = {
     "hotpotqa": "validation",
-    "hotpot_native_french": "test",
+    "hotpotqa_fr": "test",
     "tatqa": "test",
-    "openrag_bench": "test",
+    "piaf": "test",
+    "newsquadfr": "test",
+    "squad2_fr_pragnakalp": "test",
 }
 
 DATASET_AVAIL_SPLITS = {
     "hotpotqa": ["train", "validation"],
-    "hotpot_native_french": ["test"],
+    "hotpotqa_fr": ["train", "test"],
     "tatqa": ["train", "validation", "test"],
-    "openrag_bench": ["test"],
+    "piaf": ["train", "test"],
+    "newsquadfr": ["train", "validation", "test"],
+    "squad2_fr_pragnakalp": ["train", "test"],
 }
 
 # LLM-as-judge factual scoring is opt-in (adds one API call per answerable
 # sample). Enable with LUCIOLE_RAG_USE_JUDGE=1.
 _USE_JUDGE = os.getenv("LUCIOLE_RAG_USE_JUDGE", "0").strip().lower() in ("1", "true", "yes", "on")
-_JUDGE_METRICS = [luciole_rag_factual_judge, luciole_rag_refusal_judge] if _USE_JUDGE else []
-if _USE_JUDGE and _DEFAULT_JUDGE_BACKEND not in _LOCAL_JUDGE_BACKENDS and os.getenv("HF_HUB_OFFLINE"):
-    logger.warning(
-        "luciole_rag judge on the remote %r backend with HF_HUB_OFFLINE set: on a node without "
-        "outbound network every verdict fails and the judge metrics come out empty. Use "
-        "LUCIOLE_RAG_JUDGE_BACKEND=vllm with local judge weights there.",
-        _DEFAULT_JUDGE_BACKEND,
-    )
-_RAG_METRICS = {
-    "strict": [luciole_rag_sample_metrics, *_JUDGE_METRICS],
-    "generic": [luciole_rag_generic_sample_metrics, *_JUDGE_METRICS],
-}
+_RAG_METRICS = [luciole_rag_sample_metrics]
+if _USE_JUDGE:
+    _RAG_METRICS.append(luciole_rag_factual_judge)
+    _RAG_METRICS.append(luciole_rag_refusal_judge)
 
 
-# Max new tokens per generation. 2048 fits instruct models; reasoning models
-# spend it on the <think> trace and end truncated (54% of samples on
-# Luciole-1B-Thinking-DPO at 2048, 8% at 8192), so raise it for them.
-GENERATION_SIZE = int(os.getenv("LUCIOLE_RAG_GENERATION_SIZE", "2048"))
-
-
-def _dataset_source(subset: str) -> tuple[str, str, str | None]:
-    repo, config, revision = DATASET_SOURCES[subset]
-    if HF_REPO:
-        repo, config, revision = HF_REPO, subset, None
-    return repo, config, revision
-
-
-@functools.cache
-def _warn_generic_without_judge() -> None:
-    logger.warning(
-        "luciole_rag generic variants measure refusals with the judge only: without "
-        "LUCIOLE_RAG_USE_JUDGE=1 their results hold no refusal metric."
-    )
-
-
-def _subset_prompt(subset: str, refusal_rule: str = "strict"):
-    def prompt(line, task_name: str | None = None) -> Doc:
-        if refusal_rule == "generic" and not _USE_JUDGE:
-            _warn_generic_without_judge()
-        return luciole_rag_prompt(line, task_name, refusal_rule=refusal_rule)
-
-    return prompt
-
-
-def _make_task(subset: str, refusal_rule: str = "strict") -> LightevalTaskConfig:
+def _make_task(subset: str) -> LightevalTaskConfig:
     evaluation_split = DATASET_EVAL_SPLITS.get(subset, "test")
-    repo, config, revision = _dataset_source(subset)
     return LightevalTaskConfig(
-        name=f"luciole_rag:{subset}" + ("" if refusal_rule == "strict" else f"_{refusal_rule}"),
-        prompt_function=_subset_prompt(subset, refusal_rule),
+        name=f"luciole_rag:{subset}",
+        prompt_function=luciole_rag_prompt,
         suite=["community"],
-        hf_repo=repo,
-        hf_subset=config,
-        hf_revision=revision,
+        hf_repo=HF_REPO,
+        hf_subset=subset,
         hf_avail_splits=DATASET_AVAIL_SPLITS.get(subset, ["train", "test"]),
         evaluation_splits=[evaluation_split],
         few_shots_split=None,
         few_shots_select=None,
-        metrics=_RAG_METRICS[refusal_rule],
-        generation_size=GENERATION_SIZE,
+        metrics=_RAG_METRICS,
+        generation_size=2048,
         stop_sequence=[],
-        version=2,
+        version=1,
     )
 
 
-TASKS_TABLE = [_make_task(s) for s in DATASET_SUBSETS] + [_make_task(s, "generic") for s in DATASET_SUBSETS]
+TASKS_TABLE = [_make_task(s) for s in DATASET_SUBSETS]

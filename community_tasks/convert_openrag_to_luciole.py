@@ -24,7 +24,7 @@
 
 Reads a split of ``OpenLLM-France/OpenRAG-Bench`` (private: needs a Hugging
 Face token with access to the organization) and writes a parquet file whose
-rows match what ``community_tasks/luciole_rag.py`` expects:
+rows match what ``community_tasks/luciole_rag_v2.py`` expects:
 
 - ``id``: stable example identifier (kept as-is)
 - ``query``: user question (``question``)
@@ -41,7 +41,7 @@ Usage::
     python community_tasks/convert_openrag_to_luciole.py \
         [--revision <commit>] [--split reranked_gold] [--output test.parquet]
 
-``luciole_rag:openrag_bench`` reads the output of the ``reranked_gold`` split,
+``luciole_rag_v2:openrag_bench`` reads the output of the ``reranked_gold`` split,
 published as ``luciole/test.parquet`` under the ``luciole`` config of
 OpenRAG-Bench itself, so it keeps the benchmark's licenses and visibility.
 ``reranked_gold`` guarantees every evidence chunk a slot among the 10, so it
