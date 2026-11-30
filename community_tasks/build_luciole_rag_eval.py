@@ -298,8 +298,11 @@ def make_unanswerable(row: dict, pool: BackfillPool, excluded_documents: frozens
         kept.append(i)
         backfilled.append(i)
     kept.sort()
+    # Chunks a complete answer must cite: none in a row without answer.
+    required = {"required_index": []} if "required_index" in row else {}
     return {
         **row,
+        **required,
         "titles": renumber_titles([titles[i] for i in kept]),
         "retrieved_documents": [documents[i] for i in kept],
         "supporting_index": [],
@@ -631,6 +634,10 @@ def second_check(
 # ── build ──────────────────────────────────────────────────────────
 
 
+SOURCE_COLUMNS = ("id", "query", "retrieved_documents", "titles", "supporting_index", "answer")
+OPTIONAL_SOURCE_COLUMNS = ("required_index",)
+
+
 def source_row(row: dict) -> dict:
     return {
         **row,
@@ -656,9 +663,11 @@ def build_subset(subset: str, args, judge: ContextJudge | None, jev: JevJudge | 
     out_dir = args.output / subset
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # required_index (optional): the supporting chunks citation recall divides by.
+    columns = [*SOURCE_COLUMNS, *(c for c in OPTIONAL_SOURCE_COLUMNS if c in rows.column_names)]
     built, sources, clones = [], {}, {}
     for row in rows:
-        row = {key: row[key] for key in ("id", "query", "retrieved_documents", "titles", "supporting_index", "answer")}
+        row = {key: row[key] for key in columns}
         if row["supporting_index"] and hash_unit(str(row["id"])) < args.drop_ratio:
             sources[str(row["id"])] = row
             clones[str(row["id"])] = make_unanswerable(row, pool)

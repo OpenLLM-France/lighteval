@@ -1531,7 +1531,7 @@ SOURCE_DATASETS = {
 # Rows the task reads: the builder's output, one config per subset, in a
 # private repo because openrag_bench holds non-commercial chunks.
 BENCH_REPO = "OpenLLM-France/Luciole_RAG_bench"
-_BENCH_REVISION = "d858cf5612ddc2f1eca49b63eb70976c2589c454"
+_BENCH_REVISION = "140c017c963d9bb125e2e1702a46928256013696"
 DATASET_SOURCES = {subset: (BENCH_REPO, subset, _BENCH_REVISION) for subset in SOURCE_DATASETS}
 # Reads every subset from another build instead, unpinned, e.g. a local one.
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")

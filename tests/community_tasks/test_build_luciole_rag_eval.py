@@ -62,6 +62,13 @@ def test_removed_supports_are_dropped_when_nothing_is_eligible():
     assert clone["titles"] == ["Byron"] and clone["backfilled_index"] == []
 
 
+def test_clones_require_no_chunk():
+    rows = _rag_rows(("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"))
+    row = _row(rows, 0)
+    assert build.make_unanswerable(row | {"required_index": [0]}, build.BackfillPool(rows))["required_index"] == []
+    assert "required_index" not in build.make_unanswerable(row, build.BackfillPool(rows))
+
+
 def test_excluded_documents_are_not_drawn_again():
     rows = _rag_rows(
         ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
@@ -272,3 +279,22 @@ def test_second_check_sends_back_the_clones_jev_does_not_confirm(tmp_path):
     final = {r: build.make_unanswerable(row, pool) | {"context_check": "unanswerable"} for r, row in sources.items()}
     build.second_check(final, sources, jev, cache, concurrency=2)
     assert jev.calls == 2
+
+
+def test_build_keeps_required_index(tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from datasets import Dataset
+
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
+        ("q2", ["Babbage", "Paris"], ["Babbage built engines.", "Paris is large."], [0, 1], "engines"),
+    )
+    source = Dataset.from_dict(rows | {"query": [QUERY] * 2, "required_index": [[0], [0]]})
+    monkeypatch.setattr(build, "load_dataset", lambda *args, **kwargs: source)
+    monkeypatch.setattr(build, "hash_unit", lambda row_id: 0.0 if row_id == "q1" else 1.0)
+    args = Namespace(output=tmp_path, limit=None, drop_ratio=0.5)
+    build.build_subset("openrag_bench", args, judge=None, jev=None)
+    out = {r["id"]: r for r in Dataset.from_parquet(str(tmp_path / "openrag_bench" / "test.parquet"))}
+    assert out["q1"]["synthetic_unanswerable"] and out["q1"]["required_index"] == []
+    assert out["q2"]["required_index"] == [0]
