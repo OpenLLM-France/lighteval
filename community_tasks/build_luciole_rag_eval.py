@@ -373,18 +373,42 @@ def parse_context_verdict(text: str, documents: list[str]) -> dict:
     }
 
 
+CONTEXT_JUDGE_USER_TEMPLATE = (
+    "Question:\n{query}\n\nReference answer (may be unsupported):\n{answer}\n\nRetrieved documents:\n{context}"
+)
+
+
+def context_judge_cache_id(model: str, max_tokens: int, thinking: bool | None) -> str:
+    """Names a context judge in verdict keys: model, prompts, token budget and
+    thinking mode, so a verdict is never reused under other settings (an
+    "unparsed" verdict cut by a short budget, for example).
+    """
+    settings = json.dumps([CONTEXT_JUDGE_SYSTEM_PROMPT, CONTEXT_JUDGE_USER_TEMPLATE, max_tokens, thinking])
+    return f"{model}:{hashlib.sha256(settings.encode('utf-8')).hexdigest()[:12]}"
+
+
 class ContextJudge:
-    def __init__(self, url: str, model: str, api_key: str, max_tokens: int, timeout: int, thinking: bool | None):
+    def __init__(
+        self,
+        url: str,
+        model: str,
+        api_key: str,
+        max_tokens: int,
+        timeout: int,
+        thinking: bool | None,
+        legacy_cache: bool = False,
+    ):
         from openai import OpenAI
 
         self.client = OpenAI(base_url=url, api_key=api_key or "none", timeout=timeout, max_retries=3)
         self.model, self.max_tokens, self.thinking = model, max_tokens, thinking
+        self.cache_id = context_judge_cache_id(model, max_tokens, thinking)
+        # Verdicts cached under the model name alone, before the key named the
+        # settings: reused only when the caller states they used the same ones.
+        self.legacy_cache_id = model if legacy_cache else None
 
     def __call__(self, query: str, answer: str, context: str) -> str:
-        user = (
-            f"Question:\n{query}\n\nReference answer (may be unsupported):\n{answer}\n\n"
-            f"Retrieved documents:\n{context}"
-        )
+        user = CONTEXT_JUDGE_USER_TEMPLATE.format(query=query, answer=answer, context=context)
         extra = {} if self.thinking is None else {"chat_template_kwargs": {"enable_thinking": self.thinking}}
         response = self.client.chat.completions.create(
             model=self.model,
@@ -420,14 +444,21 @@ class VerdictCache:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def cached_verdict(clone: dict, cache: VerdictCache, cache_id: str, call) -> dict:
+def cached_verdict(clone: dict, cache: VerdictCache, cache_id: str, call, legacy_cache_id: str | None = None) -> dict:
     """Verdict of ``call(clone, context)`` on ``clone``, from the cache when
-    this judge already saw this context.
+    this judge already saw this context. A verdict found under
+    ``legacy_cache_id`` is copied under ``cache_id``.
     """
     context = build_context(clone["titles"], clone["retrieved_documents"])
     key = context_key(cache_id, clone["query"], clone["source_answer"], context)
     if key in cache.verdicts:
         return cache.verdicts[key]
+    if legacy_cache_id is not None:
+        legacy_key = context_key(legacy_cache_id, clone["query"], clone["source_answer"], context)
+        if legacy_key in cache.verdicts:
+            record = cache.verdicts[legacy_key] | {"key": key, "model": cache_id}
+            cache.add(record)
+            return record
     record = {"key": key, "id": str(clone["id"]), "model": cache_id}
     try:
         record |= call(clone, context)
@@ -445,7 +476,7 @@ def judge_clone(clone: dict, judge: ContextJudge, cache: VerdictCache) -> dict:
         verdict = parse_context_verdict(raw, clone["retrieved_documents"])
         return verdict | ({"raw": raw} if verdict["verdict"] == "unparsed" else {})
 
-    return cached_verdict(clone, cache, judge.model, call)
+    return cached_verdict(clone, cache, judge.cache_id, call, getattr(judge, "legacy_cache_id", None))
 
 
 def check_clones(
@@ -737,6 +768,12 @@ def main() -> None:
     parser.add_argument(
         "--judge-thinking", choices=["default", "on", "off"], default="default", help="chat_template_kwargs"
     )
+    parser.add_argument(
+        "--judge-legacy-cache",
+        action="store_true",
+        help="reuse context verdicts cached under the model name alone (builds before the key named the "
+        "judge settings); only when they were made with the same prompt, --judge-max-tokens and --judge-thinking",
+    )
     parser.add_argument("--concurrency", type=int, default=8, help="parallel judge calls")
     parser.add_argument("--max-retries", type=int, default=MAX_RETRIES)
     parser.add_argument("--no-jev", action="store_true", help="skip the second check")
@@ -756,7 +793,13 @@ def main() -> None:
         key = args.judge_key_file.read_text().strip() if args.judge_key_file else ""
         thinking = {"default": None, "on": True, "off": False}[args.judge_thinking]
         judge = ContextJudge(
-            args.judge_url, args.judge_model, key, args.judge_max_tokens, args.judge_timeout, thinking
+            args.judge_url,
+            args.judge_model,
+            key,
+            args.judge_max_tokens,
+            args.judge_timeout,
+            thinking,
+            legacy_cache=args.judge_legacy_cache,
         )
 
     jev = None
@@ -781,6 +824,7 @@ def main() -> None:
         if judge is None
         else {
             "model": args.judge_model,
+            "cache_id": judge.cache_id,
             "max_tokens": args.judge_max_tokens,
             "thinking": args.judge_thinking,
             "max_retries": args.max_retries,

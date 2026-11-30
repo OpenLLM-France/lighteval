@@ -140,7 +140,8 @@ def test_parse_context_verdict():
 class FakeJudge:
     """Says answerable, quoting it, while the context holds ``leak``."""
 
-    model = "fake"
+    model = cache_id = "fake"
+    legacy_cache_id = None
 
     def __init__(self, leak):
         self.leak, self.calls = leak, 0
@@ -199,7 +200,7 @@ def test_judge_errors_leave_the_row_out_and_are_not_cached(tmp_path):
     )
 
     class DownJudge:
-        model = "down"
+        model = cache_id = "down"
 
         def __call__(self, *args):
             raise ConnectionError("no route")
@@ -216,7 +217,8 @@ def test_an_unreadable_verdict_keeps_the_row_answerable_and_is_cached(tmp_path):
     )
 
     class SloppyJudge:
-        model, calls = "sloppy", 0
+        model = cache_id = "sloppy"
+        calls = 0
 
         def __call__(self, *args):
             self.calls += 1
@@ -319,3 +321,33 @@ def test_pool_language_overrides_the_guess():
     guessed = build.make_unanswerable(row, build.BackfillPool(rows))  # "Kénitra" reads as French
     assert guessed["retrieved_documents"][0] == "Ada Lovelace wrote 1462 letters."
     assert build.make_unanswerable(row, build.BackfillPool(rows, language="en"))["retrieved_documents"] == ["b"]
+
+
+def test_context_judge_settings_name_the_cache():
+    base = build.context_judge_cache_id("m", 1024, None)
+    assert base.startswith("m:") and base == build.context_judge_cache_id("m", 1024, None)
+    assert base != build.context_judge_cache_id("m", 6000, None) != build.context_judge_cache_id("m", 1024, False)
+
+
+def test_legacy_verdicts_are_reused_only_when_asked(tmp_path):
+    rows = _rag_rows(
+        ("q1", ["Ada Lovelace", "Byron"], ["Ada was born in London.", "b"], [0], "London"),
+        ("q2", ["Ada Lovelace (play)"], ["A play about Ada Lovelace."], [], ""),
+    )
+    clone = _clone(rows)
+    cache = build.VerdictCache(tmp_path / "verdicts.jsonl")
+    calls = []
+
+    def call(clone, context):
+        calls.append(clone["id"])
+        return {"verdict": "unanswerable", "missing": "the birthplace"}
+
+    build.cached_verdict(clone, cache, "m", call)  # a verdict cached the old way, under the model name
+    assert build.cached_verdict(clone, cache, "m:settings", call)["verdict"] == "unanswerable"
+    assert len(calls) == 2  # other settings: the judge is called again
+    cache = build.VerdictCache(tmp_path / "legacy.jsonl")
+    build.cached_verdict(clone, cache, "m", call)
+    record = build.cached_verdict(clone, cache, "m:settings", call, legacy_cache_id="m")
+    assert len(calls) == 3 and record["model"] == "m:settings"
+    assert build.cached_verdict(clone, build.VerdictCache(tmp_path / "legacy.jsonl"), "m:settings", call)
+    assert len(calls) == 3  # copied under the new key
