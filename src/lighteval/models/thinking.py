@@ -52,13 +52,13 @@ logger = logging.getLogger(__name__)
 THINK_START_TAG = "<think>"
 THINK_END_TAG = "</think>"
 
-# Reasoning tag pairs that some model families ship as dedicated vocabulary tokens — whether or not
+# Reasoning tag pairs that some model families ship as dedicated vocabulary tokens, whether or not
 # they are flagged "special". Their presence in the vocab is a reliable "this is a reasoning model"
 # signal, because such tokens only ship with reasoning checkpoints. Currently: Mistral/Magistral/
 # Ministral reasoning models (``[THINK]``/``[/THINK]``, tekken control tokens from 2507+ releases).
 # NB: these should NOT be flagged *special*, or ``skip_special_tokens`` (on by default in every
-# backend) strips them from the decoded text and breaks the two-phase stop/split — see
-# `reasoning_tags_are_special`.
+# backend) strips them from the decoded text and breaks the two-phase stop/split (see
+# `reasoning_tags_are_special`).
 DECLARED_REASONING_TAG_PAIRS: list[tuple[str, str]] = [("[THINK]", "[/THINK]")]
 
 # Default reasoning budget (in tokens) for thinking models, used when the model args do not
@@ -100,7 +100,7 @@ def resolve_reasoning_tags(tokenizer) -> tuple[str, str]:
 def reasoning_stop_config(tokenizer, end_tag: str) -> tuple[list[int], list[int]]:
     """How to stop phase-1 reasoning at ``end_tag``, and which ids re-close it between phases.
 
-    Returns ``(close_tag_ids, stop_thinking_token_ids)`` — the latter being only the reasoning end
+    Returns ``(close_tag_ids, stop_thinking_token_ids)``, the latter being only the reasoning end
     tag, never other stop tokens. Two tag families need different stop strategies:
 
     - **Single dedicated token** (e.g. Mistral ``[/THINK]``, one special token id): decoding with
@@ -166,7 +166,7 @@ def channel_reasoning_ids(tokenizer) -> Optional[dict]:
 def _prompt_opens_analysis_channel(rendered_prompt: str) -> bool:
     """Whether a rendered generation prompt primes an *open* ``analysis`` channel (e.g. Olala).
 
-    True when the last channel opened is ``analysis`` and it is not yet closed — the channel analogue
+    True when the last channel opened is ``analysis`` and it is not yet closed: the channel analogue
     of `prompt_primes_thinking`. This drives detection for harmony/channel reasoning models.
     """
     idx = rendered_prompt.rfind(CHANNEL_START_TOKEN)
@@ -287,8 +287,8 @@ class ThinkingGenSample:
 
 
 # A backend generation primitive: given a batch of pre-tokenized prompts, a max number of new
-# tokens, the stop strings, the reasoning end-tag token id(s) to also stop on (``stop_thinking_token_ids``
-# — only the reasoning end tag, and empty unless it is a single dedicated token, e.g. Mistral
+# tokens, the stop strings, the reasoning end-tag token id(s) to also stop on (``stop_thinking_token_ids``:
+# only the reasoning end tag, and empty unless it is a single dedicated token, e.g. Mistral
 # ``[/THINK]``), and the number of samples per prompt, return one list of samples per prompt (outer
 # list aligned with ``inputs``; inner list has ``num_samples`` entries).
 GenerateFn = Callable[[list[list[int]], Optional[int], list[str], list[int], int], list[list[ThinkingGenSample]]]
@@ -322,13 +322,13 @@ def detect_thinking_model(  # noqa: C901
     0. **Ships reasoning tokens** (e.g. Mistral/Magistral/Ministral ``[THINK]``/``[/THINK]``):
        these dedicated vocabulary tokens (special or not) only ship with reasoning checkpoints, so
        their presence is itself the signal. This is the *only* reliable cue for such models, because
-       they self-emit the tags — nothing is primed in the prompt and there is no toggle. It is
+       they self-emit the tags; nothing is primed in the prompt and there is no toggle. It is
        vocab-based, so it does not need an HF ``chat_template`` and works for vLLM's Mistral/tekken
-       tokenizer (which has no ``chat_template`` attribute) — hence checked before that guard.
+       tokenizer (which has no ``chat_template`` attribute), hence checked before that guard.
     1. **Primes an open start tag** (e.g. DeepSeek-R1): the configured generation prompt ends inside
        an unclosed ``<think>`` (`prompt_primes_thinking`), so the model must reason first.
     2. **Toggle-responsive template** (e.g. Qwen3): turning thinking *off* changes the generation
-       prompt around the ``<think>`` tag — Qwen3 injects an empty ``<think></think>`` to *suppress*
+       prompt around the ``<think>`` tag: Qwen3 injects an empty ``<think></think>`` to *suppress*
        reasoning when ``enable_thinking=False`` and omits it when enabled. If the on/off renders
        differ and involve ``<think>``, the model reasons when thinking is enabled. This catches
        models that emit ``<think>`` themselves rather than priming it in the prompt.
@@ -345,7 +345,7 @@ def detect_thinking_model(  # noqa: C901
     # Signal 0: the model ships dedicated reasoning tokens (e.g. Mistral [THINK]/[/THINK]), special
     # or not. Structural evidence that the model reasons, so (like signal 1) it fires regardless of
     # ``enable_thinking``: such models self-emit the tags and have no toggle to suppress. Vocab-based,
-    # so it runs *before* the chat_template guard below — the Mistral/tekken tokenizer has no HF
+    # so it runs *before* the chat_template guard below: the Mistral/tekken tokenizer has no HF
     # ``chat_template`` attribute, and bailing out there would miss these models.
     if declared_reasoning_tags(tokenizer) is not None:
         return True
@@ -372,7 +372,7 @@ def detect_thinking_model(  # noqa: C901
             **extra,
         )
 
-    # Signal 0b: harmony channel reasoning (e.g. OVHaiLLM Olala, gpt-oss) — the configured generation
+    # Signal 0b: harmony channel reasoning (e.g. OVHaiLLM Olala, gpt-oss): the configured generation
     # prompt primes an open ``analysis`` channel. Detected by rendering, since the channel delimiters
     # are special tokens; forwarding chat_template_kwargs lets a template that gates reasoning on, e.g.,
     # reasoning_effort be probed in its configured mode (and disabled via reasoning_effort stays off).
@@ -463,7 +463,7 @@ def two_phase_generate(
     ``generate_fn`` is the backend primitive (see `GenerateFn`); ``end_tag`` is the reasoning end
     tag (``</think>`` or e.g. Mistral ``[/THINK]``) and ``close_tag_ids`` are its token ids for
     this tokenizer. ``stop_thinking_token_ids`` lets phase 1 stop on the end tag's token id instead
-    of its string — needed when the tag is a special token that decoding strips from the text
+    of its string, needed when the tag is a special token that decoding strips from the text
     (Mistral); empty for string tags (``</think>``). See `reasoning_stop_config`.
     """
     stop_thinking_token_ids = list(stop_thinking_token_ids or [])

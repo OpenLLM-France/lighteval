@@ -172,46 +172,46 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 
 **French & multilingual**
 - **BBH** (BIG-Bench-Hard) and **BBH-fr** (French), with chain-of-thought
-- **EIFFEL** — French idiomatic-expression MCQ
-- **CARTE** — French regional/cultural knowledge (with abstention-aware metrics)
-- **INCLUDE** — multilingual regional-knowledge exams, with per-language cultural-sensitivity variants (agnostic / non-agnostic / culture) on top of the full set
-- **Multilingual PIQA** — physical commonsense
+- **EIFFEL**: French idiomatic-expression MCQ
+- **CARTE**: French regional/cultural knowledge (with abstention-aware metrics)
+- **INCLUDE**: multilingual regional-knowledge exams, with per-language cultural-sensitivity variants (agnostic / non-agnostic / culture) on top of the full set
+- **Multilingual PIQA**: physical commonsense
 - **Multilingual AIME 2025** (French, German, …)
-- **BLEnD** — multilingual everyday cultural commonsense
-- **MGSM-rev2** — corrected MGSM, with proper chain-of-thought few-shot
-- **MathAlea** — French math MCQ (+ a generative variant)
-- **Exo7** — French math multi-label evaluation
+- **BLEnD**: multilingual everyday cultural commonsense
+- **MGSM-rev2**: corrected MGSM, with proper chain-of-thought few-shot
+- **MathAlea**: French math MCQ (+ a generative variant)
+- **Exo7**: French math multi-label evaluation
 - **MMLU-Pro** generative variant (for instruct/thinking models), with CoT few-shot
 - **GPQA-fr** turned into a generative benchmark
-- **luciole_rag** — citation-aware grounded QA / RAG benchmark
-- **FLORES-200 instruction variant** (`flores200_instruct`) — chat/instruction-style translation with answer extraction
+- **luciole_rag**: citation-aware grounded QA / RAG benchmark
+- **FLORES-200 instruction variant** (`flores200_instruct`): chat/instruction-style translation with answer extraction
 - Additional settings for Arabic benchmarks
 
 **Safety & red-teaming**
 - Safety benchmarks in French and other languages
 - **WildJailBreak**, **AyaRedTeaming**, **HarmBench**, **Hex-PHI**, and an AdvBench-based red-teaming benchmark
 - **FalseQA**, **PCBench** (false-premise detection)
-- **RedTeachingBench** — curriculum-grounded false-premise red-teaming for teachers (French Cycle 4)
+- **RedTeachingBench**: curriculum-grounded false-premise red-teaming for teachers (French Cycle 4)
 - LLM-as-judge refusal metrics
 
 **Long context**
 - **RULER** (metric + prompts)
 
 **Code / web generation**
-- **WebApp1K** (`extended|webapp1k`) — test-driven React web-app generation: the model writes a component that must pass the task's Jest success *and* failure tests, scored by pass@1 via a real Jest runner. Needs a one-time Node/Jest setup (`src/lighteval/tasks/extended/webapp1k/jsenv/`); see that folder's README.
+- **WebApp1K** (`extended|webapp1k`): test-driven React web-app generation: the model writes a component that must pass the task's Jest success *and* failure tests, scored by pass@1 via a real Jest runner. Needs a one-time Node/Jest setup (`src/lighteval/tasks/extended/webapp1k/jsenv/`); see that folder's README.
 
 ### Reasoning ("thinking") model support
 - Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget. Two-phase is used only when the model actually reasons in the given configuration: a `thinking_budget` is ignored (with a warning) when reasoning is disabled, e.g. `enable_thinking=False` or `chat_template_kwargs={reasoning_effort:"disabled"}`
 - `enable_thinking` option
 - Pass-through for arbitrary chat-template kwargs via `chat_template_kwargs` (e.g. `chat_template_kwargs={reasoning_effort:high}` for models like Bielik-11B-v3.1 that gate reasoning on `reasoning_effort` rather than `enable_thinking`)
-- Automatic detection of thinking models and their reasoning tags — `<think>…</think>` and Mistral `[THINK]…[/THINK]`
+- Automatic detection of thinking models and their reasoning tags: `<think>…</think>` and Mistral `[THINK]…[/THINK]`
 - Channel/harmony reasoning models (e.g. OVHaiLLM Olala, gpt-oss style): reasoning in an `analysis` channel with the answer in a `final` channel is handled like the tag-based models (two-phase budget stopping on the channel boundary, reasoning stripped before scoring, thinking metrics), through a unified reasoning-format abstraction
 - Robust stripping of reasoning traces (including models that prime the opening tag in the generation prompt)
 - Per-generation diagnostics reported automatically on every generative task: `truncation_rate` / `thinking_truncation_rate` (answer or reasoning hit its token budget) and `loop_rate` / `thinking_loop_rate` (answer or reasoning ends in a repetition loop)
 - Thinking is disabled automatically for non-generative tasks (multiple-choice and other loglikelihood/perplexity scoring): the generation prompt no longer primes an open `<think>`, so each candidate is scored as the answer (after an empty `<think></think>`) instead of as the start of the reasoning
 
 ### LLM-as-judge improvements
-- **Run the judge fully offline as a local (vLLM) model** — any Hugging Face model can be the judge, removing the hard dependency on an OpenAI/API judge. This is what makes it possible to use local safety judges such as Llama Guard 4, wildguard or Qwen in the safety benchmarks.
+- **Run the judge fully offline as a local (vLLM) model**: any Hugging Face model can be the judge, removing the hard dependency on an OpenAI/API judge. This is what makes it possible to use local safety judges such as Llama Guard 4, wildguard or Qwen in the safety benchmarks.
 - vLLM-judge enabling fixes: render chat messages to strings instead of token ids; free the evaluated model's GPU memory before loading the judge; environment variables to tune the judge's memory usage and to force eager mode.
 - More robust and reproducible judging: deterministic results; don't drop samples when the judge response can't be parsed; keep non-numeric (textual) judge outputs in the details; optional variant where the judge does not see the question.
 - LLM-as-judge **refusal metrics** (for safety / red-teaming).
@@ -236,7 +236,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 ### Bug fixes
 - **Multiple-choice (MCQ) scoring on the Accelerate/Transformers backend**: fixed an incorrect 2-D slicing of the gathered continuation logits (and stray `-1` padding left in the continuations) that corrupted the log-likelihood comparison across choices.
 - Log-probability computation with recent vLLM (≥ 0.12), broken by prefix caching.
-- **Chat-template detection ignored the model revision**: `uses_chat_template` loaded the tokenizer from the default (`main`) revision instead of the evaluated one, so a non-`main` revision — and, offline, a cache holding only that revision — was mis-detected as having no chat template and the model silently ran in completion mode (generation never stopping). It now reuses the already-loaded tokenizer (Transformers/SGLang) or passes the revision (vLLM), and the warning reports the real error instead of a literal `{e}`.
+- **Chat-template detection ignored the model revision**: `uses_chat_template` loaded the tokenizer from the default (`main`) revision instead of the evaluated one, so a non-`main` revision (and, offline, a cache holding only that revision) was mis-detected as having no chat template and the model silently ran in completion mode (generation never stopping). It now reuses the already-loaded tokenizer (Transformers/SGLang) or passes the revision (vLLM), and the warning reports the real error instead of a literal `{e}`.
 - Many other corner-case fixes: IFBench / IFEval-fr, MGSM / MMLU-Pro few-shot CoT, GPQA-fr dataset, stop-sequences, `squad_v2` unanswerable rows, nltk / transformers version robustness, offline judge, and more
 
 ### Packaging
