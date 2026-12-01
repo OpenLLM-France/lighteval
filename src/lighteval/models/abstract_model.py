@@ -140,10 +140,13 @@ class ModelConfig(BaseModel, extra="forbid"):
                 'model': {'model_name': 'gpt2', 'use_cache': True, 'generation_parameters': {'temperature': 0.7}},
             }
         """
-        # Parse the nested JSON-like fields first (generation_parameters, chat_template_kwargs), then
-        # strip them out so the remaining comma-separated args can be split naively. The pattern is
-        # non-greedy so several {...} fields in the same string do not get merged into one.
-        nested_dict_keys = ("generation_parameters", "chat_template_kwargs")
+        # Parse the nested JSON-like fields first (generation_parameters, chat_template_kwargs,
+        # engine_kwargs), then strip them out so the remaining comma-separated args can be split
+        # naively. The pattern is non-greedy so several {...} fields in the same string do not get
+        # merged into one. A field given several times is merged (later keys win), so e.g.
+        # "generation_parameters={temperature:0.8},generation_parameters={thinking_budget:16384}"
+        # keeps both settings.
+        nested_dict_keys = ("generation_parameters", "chat_template_kwargs", "engine_kwargs")
         nested_values: dict = {}
         pattern = re.compile(r"(\w+)=(\{.*?\}|[^,]+)")
         for key, value in pattern.findall(args):
@@ -153,7 +156,7 @@ class ModelConfig(BaseModel, extra="forbid"):
                 parsed = re.sub(r"(\w+):", r'"\1":', value)
                 # for k, v where v are strings, we quote them too
                 parsed = re.sub(r":\s*([A-Za-z_][\w.-]*)\s*(?=[,}])", r':"\1"', parsed)
-                nested_values[key] = json.loads(parsed)
+                nested_values[key] = {**nested_values.get(key, {}), **json.loads(parsed)}
 
         for key in nested_dict_keys:
             args = re.sub(rf"{key}=\{{.*?\}},?", "", args)
