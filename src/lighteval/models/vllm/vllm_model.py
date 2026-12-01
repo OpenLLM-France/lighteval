@@ -578,9 +578,15 @@ class VLLMModel(LightevalModel):
         return model
 
     def _create_auto_tokenizer(self, config: VLLMModelConfig):
+        # _tokenizer_mode is resolved in __init__; recompute it if this is called on its own.
+        tokenizer_mode = getattr(self, "_tokenizer_mode", None) or (
+            "mistral"
+            if _model_uses_mistral_tokenizer(config.tokenizer or config.model_name, config.revision)
+            else "auto"
+        )
         tokenizer = get_tokenizer(
             config.tokenizer or config.model_name,  # use HF tokenizer for non-HF models, like GGUF model.
-            tokenizer_mode=self._tokenizer_mode,
+            tokenizer_mode=tokenizer_mode,
             trust_remote_code=config.trust_remote_code,
             revision=config.revision,
         )

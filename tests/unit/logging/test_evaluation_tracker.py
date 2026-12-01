@@ -243,6 +243,7 @@ class TestProperties(unittest.TestCase):
             "min_new_tokens": None,
             "seed": None,
             "stop_tokens": None,
+            "thinking_budget": None,
             "temperature": 0,
             "top_k": None,
             "min_p": None,
