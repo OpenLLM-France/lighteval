@@ -39,6 +39,8 @@ sample-by-sample results* to debug and see how your models stack-up.
 
 *Customization at your fingertips*: letting you either browse all our existing tasks and [metrics](https://huggingface.co/docs/lighteval/metric-list) or effortlessly create your own [custom task](https://huggingface.co/docs/lighteval/adding-a-custom-task) and [custom metric](https://huggingface.co/docs/lighteval/adding-a-new-metric), tailored to your needs.
 
+> **🇫🇷 OpenLLM-France fork.** This is the OpenLLM-France fork of lighteval, maintained by the OpenLLM-France consortium, on top of upstream [huggingface/lighteval](https://github.com/huggingface/lighteval). It adds a suite of French and multilingual benchmarks, safety and red-teaming evaluations, translation metrics (COMET, MetricX), long-context (RULER) and reasoning-model (thinking-budget) support, an offline-capable LLM-as-judge, and many bug fixes and backend-robustness improvements. See [OpenLLM-France fork additions](#openllm-france-fork-additions) for the full list.
+
 
 ## Available Tasks
 
@@ -51,7 +53,7 @@ you need, or, here's an overview of some *popular benchmarks*:
 ### 📚 **Knowledge**
 - **General Knowledge**: MMLU, MMLU-Pro, MMMU, BIG-Bench
 - **Question Answering**: TriviaQA, Natural Questions, SimpleQA, Humanity's Last Exam (HLE)
-- **Specialized**: GPQA, AGIEval
+- **Specialized**: GPQA, AGIEval, LEXam
 
 ### 🧮 **Math and Code**
 - **Math Problems**: GSM8K, GSM-Plus, MATH, MATH500
@@ -72,7 +74,7 @@ you need, or, here's an overview of some *popular benchmarks*:
   - **Arabic**: ArabicMMLU
   - **Filipino**: FilBench
   - **French**: IFEval-fr, GPQA-fr, BAC-fr
-  - **German**: German RAG Eval
+  - **German**: German RAG Eval, SwiLTra-Bench
   - **Serbian**: Serbian LLM Benchmark, OZ Eval
   - **Turkic**: TUMLU (9 Turkic languages)
   - **Chinese**: CMMLU, CEval, AGIEval
@@ -145,14 +147,9 @@ MODEL_NAME = "meta-llama/Meta-Llama-3-8B-Instruct"
 BENCHMARKS = "gsm8k"
 
 evaluation_tracker = EvaluationTracker(output_dir="./results")
-pipeline_params = PipelineParameters(
-    launcher_type=ParallelismManager.NONE,
-    max_samples=2
-)
+pipeline_params = PipelineParameters(launcher_type=ParallelismManager.NONE, max_samples=2)
 
-model = AutoModelForCausalLM.from_pretrained(
-  MODEL_NAME, device_map="auto"
-)
+model = AutoModelForCausalLM.from_pretrained(MODEL_NAME, device_map="auto")
 config = TransformersModelConfig(model_name=MODEL_NAME, batch_size=1)
 model = TransformersModel.from_model(model, config)
 
@@ -167,6 +164,85 @@ results = pipeline.evaluate()
 pipeline.show_results()
 results = pipeline.get_results()
 ```
+
+## OpenLLM-France fork additions
+
+This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-France) consortium on top of upstream [huggingface/lighteval](https://github.com/huggingface/lighteval). Below is a summary of what it adds, grouped by category.
+
+### Added benchmarks and tasks
+
+**French & multilingual**
+- **BBH** (BIG-Bench-Hard) and **BBH-fr** (French), with chain-of-thought
+- **EIFFEL**: French idiomatic-expression MCQ
+- **CARTE**: French regional/cultural knowledge (with abstention-aware metrics)
+- **INCLUDE**: multilingual regional-knowledge exams, with per-language cultural-sensitivity variants (agnostic / non-agnostic / culture) on top of the full set
+- **Multilingual PIQA**: physical commonsense
+- **Multilingual AIME 2025** (French, German, …)
+- **BLEnD**: multilingual everyday cultural commonsense
+- **MGSM-rev2**: corrected MGSM, with proper chain-of-thought few-shot
+- **MathAlea**: French math MCQ (+ a generative variant)
+- **Exo7**: French math multi-label evaluation
+- **MMLU-Pro** generative variant (for instruct/thinking models), with CoT few-shot
+- **GPQA-fr** turned into a generative benchmark
+- **luciole_rag**: citation-aware grounded QA / RAG benchmark
+- **FLORES-200 instruction variant** (`flores200_instruct`): chat/instruction-style translation with answer extraction
+- Additional settings for Arabic benchmarks
+
+**Safety & red-teaming**
+- Safety benchmarks in French and other languages
+- **WildJailBreak**, **AyaRedTeaming**, **HarmBench**, **Hex-PHI**, and an AdvBench-based red-teaming benchmark
+- **FalseQA**, **PCBench** (false-premise detection)
+- **RedTeachingBench**: curriculum-grounded false-premise red-teaming for teachers (French Cycle 4)
+- LLM-as-judge refusal metrics
+
+**Long context**
+- **RULER** (metric + prompts)
+
+**Code / web generation**
+- **WebApp1K** (`webapp1k`): test-driven React web-app generation: the model writes a component that must pass the task's Jest success *and* failure tests, scored by pass@1 via a real Jest runner. Needs a one-time Node/Jest setup (`src/lighteval/tasks/tasks/webapp1k/jsenv/`); see that folder's README.
+
+### Reasoning ("thinking") model support
+- Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget. Two-phase is used only when the model actually reasons in the given configuration: a `thinking_budget` is ignored (with a warning) when reasoning is disabled, e.g. `enable_thinking=False` or `chat_template_kwargs={reasoning_effort:"disabled"}`
+- `enable_thinking` option
+- Pass-through for arbitrary chat-template kwargs via `chat_template_kwargs` (e.g. `chat_template_kwargs={reasoning_effort:high}` for models like Bielik-11B-v3.1 that gate reasoning on `reasoning_effort` rather than `enable_thinking`)
+- Automatic detection of thinking models and their reasoning tags: `<think>…</think>` and Mistral `[THINK]…[/THINK]`
+- Channel/harmony reasoning models (e.g. OVHaiLLM Olala, gpt-oss style): reasoning in an `analysis` channel with the answer in a `final` channel is handled like the tag-based models (two-phase budget stopping on the channel boundary, reasoning stripped before scoring, thinking metrics), through a unified reasoning-format abstraction
+- Robust stripping of reasoning traces (including models that prime the opening tag in the generation prompt)
+- Per-generation diagnostics reported automatically on every generative task: `truncation_rate` / `thinking_truncation_rate` (answer or reasoning hit its token budget) and `loop_rate` / `thinking_loop_rate` (answer or reasoning ends in a repetition loop)
+- Thinking is disabled automatically for non-generative tasks (multiple-choice and other loglikelihood/perplexity scoring): the generation prompt no longer primes an open `<think>`, so each candidate is scored as the answer (after an empty `<think></think>`) instead of as the start of the reasoning
+
+### LLM-as-judge improvements
+- **Run the judge fully offline as a local (vLLM) model**: any Hugging Face model can be the judge, removing the hard dependency on an OpenAI/API judge. This is what makes it possible to use local safety judges such as Llama Guard 4, wildguard or Qwen in the safety benchmarks.
+- vLLM-judge enabling fixes: render chat messages to strings instead of token ids; free the evaluated model's GPU memory before loading the judge; environment variables to tune the judge's memory usage and to force eager mode.
+- More robust and reproducible judging: deterministic results; don't drop samples when the judge response can't be parsed; keep non-numeric (textual) judge outputs in the details; optional variant where the judge does not see the question.
+- LLM-as-judge **refusal metrics** (for safety / red-teaming).
+
+### Translation metrics
+- **COMET** and **MetricX** metrics, wired into the FLORES benchmarks (device/batch options, GPU execution, offline-safe)
+- FLORES made to work with the parquet version of the dataset
+
+### Backend, performance & robustness
+- Auto-detect the **Mistral/tekken tokenizer** (no more `LIGHTEVAL_TOKENIZER_MODE`)
+- Context-parallelism support (vLLM ≥ 0.15); fixes for mixing data/pipeline parallelism
+- Compatibility with recent vLLM versions (engine-arg filtering with warnings, logprob/prefix-caching fixes)
+- Memory controls (free the model before the judge, litellm logprob RAM fix, KV-cache length limits)
+- Caching fixes: `LIGHTEVAL_DISABLE_CACHE`, address-independent cache keys, unique `doc.id` across splits
+- Honour `HF_HOME`; offline-safe dataset/tokenizer loading; env vars for eager mode and VLM/Mistral loading
+- Option to set up a run **without actually running the evaluation** (dry run, e.g. to validate task/model loading)
+- **Robust result saving**: write the results JSON *before* building the details, so results survive even when details serialization fails (e.g. the Arrow 2 GB overflow on `live_code_bench`); such a failure is still surfaced as a non-zero exit
+- vLLM `engine_kwargs={...}` model arg to pass any extra vLLM engine argument, e.g. `engine_kwargs={mamba_ssm_cache_dtype:float32}` for hybrid Mamba models that need a float32 recurrent state, such as OVHaiLLM Olala (bf16 makes long generations degrade into repetition loops)
+- Model-arg dicts (`generation_parameters`, `chat_template_kwargs`, `engine_kwargs`) given several times are merged instead of the last one silently replacing the others
+- vLLM log-likelihood: re-score the few requests that come back with NaN logprobs (batch-dependent kernel issue seen with hybrid Mamba/MoE models such as Olala), instead of aborting the whole run
+
+### Bug fixes
+- **Multiple-choice (MCQ) scoring on the Accelerate/Transformers backend**: fixed an incorrect 2-D slicing of the gathered continuation logits (and stray `-1` padding left in the continuations) that corrupted the log-likelihood comparison across choices.
+- Log-probability computation with recent vLLM (≥ 0.12), broken by prefix caching.
+- **Chat-template detection ignored the model revision**: `uses_chat_template` loaded the tokenizer from the default (`main`) revision instead of the evaluated one, so a non-`main` revision (and, offline, a cache holding only that revision) was mis-detected as having no chat template and the model silently ran in completion mode (generation never stopping). It now reuses the already-loaded tokenizer (Transformers/SGLang) or passes the revision (vLLM), and the warning reports the real error instead of a literal `{e}`.
+- Many other corner-case fixes: IFBench / IFEval-fr, MGSM / MMLU-Pro few-shot CoT, GPQA-fr dataset, stop-sequences, `squad_v2` unanswerable rows, nltk / transformers version robustness, offline judge, and more
+
+### Packaging
+- Community-task JSON stored as regular files (not Git LFS)
+- Fork-specific install / doc-build adjustments; built-in French/English system prompts; per-doc system-role support via `Doc.specific`
 
 ## 🙏 Acknowledgements
 

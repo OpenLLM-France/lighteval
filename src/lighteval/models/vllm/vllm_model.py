@@ -24,16 +24,28 @@ import asyncio
 import gc
 import itertools
 import logging
+import math
 import os
+import time
 from typing import Coroutine, Optional
 
 import torch
-from pydantic import NonNegativeFloat, NonNegativeInt, PositiveInt
+from packaging.version import Version
+from pydantic import NonNegativeFloat, NonNegativeInt, PositiveInt, model_validator
 from tqdm import tqdm
 
 from lighteval.data import GenerativeTaskDataset, LoglikelihoodDataset
 from lighteval.models.abstract_model import LightevalModel, ModelConfig
 from lighteval.models.model_output import ModelResponse
+from lighteval.models.thinking import (
+    DEFAULT_THINKING_BUDGET,
+    ThinkingGenSample,
+    ensure_reasoning_tags_decodable,
+    resolve_is_thinking_model,
+    resolve_reasoning_spec,
+    resolve_reasoning_tags,
+    two_phase_generate,
+)
 from lighteval.models.utils import _simplify_name, uses_chat_template
 from lighteval.tasks.prompt_manager import PromptManager
 from lighteval.tasks.requests import Doc, SamplingMethod
@@ -42,6 +54,30 @@ from lighteval.utils.imports import is_package_available, requires
 
 
 logger = logging.getLogger(__name__)
+
+
+def _model_uses_mistral_tokenizer(model_name: str, revision: str = "main") -> bool:
+    """Whether a model ships a ``tekken.json`` tokenizer file.
+
+    transformers v5 routes any model that ships a ``tekken.json`` to its
+    ``MistralCommonBackend`` tokenizer, which is incompatible with vLLM's
+    ``tokenizer_mode="auto"`` path (it has no ``is_fast`` attribute). For these
+    models vLLM must use its native ``tokenizer_mode="mistral"`` instead.
+
+    The check is local-only (no network), so it is safe under ``HF_HUB_OFFLINE``.
+    """
+    # Local directory: look for the file directly.
+    if os.path.isdir(model_name):
+        return os.path.isfile(os.path.join(model_name, "tekken.json"))
+    # Hub repo id: look in the local HF cache (resolves the revision ref offline).
+    try:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(model_name, "tekken.json", revision=revision)
+        return isinstance(cached, str)
+    except Exception as e:  # pragma: no cover - detection must never be fatal
+        logger.debug("Could not determine tokenizer backend for %s: %s", model_name, e)
+        return False
 
 
 def build_vllm_token_prompts(inputs: list[list[int]]) -> list:
@@ -86,6 +122,33 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 STARTING_BATCH_SIZE = 512
 
 
+def _filter_vllm_kwargs(kwargs: dict) -> dict:
+    """Keep only the kwargs accepted by the installed vLLM ``EngineArgs``.
+
+    vLLM changes its engine arguments across versions (e.g. ``swap_space`` exists up to ~0.23 but was
+    removed in 0.27). Passing an argument the installed version does not know crashes ``LLM(**kwargs)``.
+    We therefore drop keys that are not ``EngineArgs`` fields for the installed vLLM. This never drops
+    a valid argument (only ones the running version does not have), and if ``EngineArgs`` cannot be
+    introspected (unknown layout) it returns the kwargs unchanged — so it is a no-op on older vLLM.
+    """
+    try:
+        import dataclasses
+
+        from vllm.engine.arg_utils import EngineArgs
+
+        valid = {f.name for f in dataclasses.fields(EngineArgs)}
+        dropped = sorted(k for k in kwargs if k not in valid)
+        if dropped:
+            logger.warning(
+                "Dropping vLLM engine arg(s) not accepted by the installed vLLM version: %s. "
+                "If you rely on any of these, check whether they were renamed/removed in your vLLM.",
+                ", ".join(dropped),
+            )
+        return {k: v for k, v in kwargs.items() if k in valid}
+    except Exception:
+        return kwargs
+
+
 class VLLMModelConfig(ModelConfig):
     """Configuration class for VLLM inference engine.
 
@@ -110,6 +173,16 @@ class VLLMModelConfig(ModelConfig):
             Number of GPUs to use for data parallelism. Defaults to 1.
         pipeline_parallel_size (PositiveInt):
             Number of GPUs to use for pipeline parallelism. Defaults to 1.
+        prefill_context_parallel_size (PositiveInt):
+            Number of GPUs to use for prefill context parallelism. Splits long sequences across GPUs
+            during the prefill phase, reducing peak KV-cache memory. Requires vllm >= 0.15.0 and an
+            attention backend that sets supports_pcp=True (not available in vllm 0.15.1).
+            Increases total GPU count by this factor. Defaults to 1 (disabled).
+        decode_context_parallel_size (PositiveInt):
+            Number of context parallel groups for the decode phase. Shards the KV cache along
+            the token dimension, reusing the existing TP GPUs (does not require extra GPUs).
+            tensor_parallel_size must be divisible by this value. Requires vllm >= 0.15.0.
+            Defaults to 1 (disabled).
         gpu_memory_utilization (NonNegativeFloat):
             Fraction of GPU memory to use. Lower this if running out of memory. Defaults to 0.9.
         enable_prefix_caching (bool):
@@ -121,8 +194,13 @@ class VLLMModelConfig(ModelConfig):
             Quantization method.
         load_format (str | None):
             The format of the model weights to load. choices: auto, pt, safetensors, npcache, dummy, tensorizer, sharded_state, gguf, bitsandbytes, mistral, runai_streamer.
+        engine_kwargs (dict | None):
+            Extra keyword arguments passed as-is to the vLLM engine (``EngineArgs``), overriding the
+            ones lighteval sets, e.g. ``engine_kwargs={mamba_ssm_cache_dtype:float32}`` for hybrid
+            models that need a float32 Mamba state (OVHaiLLM Olala: a bf16 state makes long generations
+            degrade into repetition loops). Arguments unknown to the installed vLLM are dropped.
         swap_space (PositiveInt):
-            CPU swap space size in GiB per GPU. Defaults to 4.
+            Deprecated and ignored: vllm no longer exposes this option. Kept so existing configs still load.
         seed (NonNegativeInt):
             Random seed for reproducibility. Defaults to 1234.
         trust_remote_code (bool):
@@ -173,6 +251,19 @@ class VLLMModelConfig(ModelConfig):
     tensor_parallel_size: PositiveInt = 1  # how many GPUs to use for tensor parallelism
     data_parallel_size: PositiveInt = 1  # how many GPUs to use for data parallelism
     pipeline_parallel_size: PositiveInt = 1  # how many GPUs to use for pipeline parallelism
+    prefill_context_parallel_size: PositiveInt = 1  # context parallelism for prefill phase (requires vllm >= 0.15.0)
+    decode_context_parallel_size: PositiveInt = 1  # context parallelism for decode phase (requires vllm >= 0.15.0)
+
+    @model_validator(mode="after")
+    def validate_context_parallelism(self) -> "VLLMModelConfig":
+        if self.decode_context_parallel_size > 1:
+            if self.tensor_parallel_size % self.decode_context_parallel_size != 0:
+                raise ValueError(
+                    f"tensor_parallel_size ({self.tensor_parallel_size}) must be divisible by "
+                    f"decode_context_parallel_size ({self.decode_context_parallel_size})."
+                )
+        return self
+
     gpu_memory_utilization: NonNegativeFloat = 0.9  # lower this if you are running out of memory
     enable_prefix_caching: bool = None  # whether to enable prefix caching to speed up generation. May use more memory. Should be disabled for LFM2
     max_model_length: PositiveInt | None = (
@@ -180,7 +271,8 @@ class VLLMModelConfig(ModelConfig):
     )
     quantization: str | None = None
     load_format: str | None = None
-    swap_space: PositiveInt = 4  # CPU swap space size (GiB) per GPU.
+    engine_kwargs: dict | None = None  # extra vLLM EngineArgs, e.g. {"mamba_ssm_cache_dtype": "float32"}
+    swap_space: PositiveInt = 4  # deprecated, ignored: removed from vllm
     seed: NonNegativeInt = 1234
     trust_remote_code: bool = False
     add_special_tokens: bool = True
@@ -191,6 +283,9 @@ class VLLMModelConfig(ModelConfig):
     max_num_seqs: PositiveInt = 128  # maximum number of sequences per iteration; This variable and `max_num_batched_tokens` effectively control the batch size at prefill stage. See https://github.com/vllm-project/vllm/issues/2492 for detailed explaination.
     max_num_batched_tokens: PositiveInt = 2048  # maximum number of tokens per batch
     subfolder: str | None = None
+    max_images: int | None = (
+        None  # cap images per prompt (use 0 to run a text-only eval on a multimodal model and skip vision profiling)
+    )
     is_async: bool = False  # Whether to use the async version or sync version of the model
     override_chat_template: bool = None
 
@@ -204,11 +299,36 @@ class VLLMModel(LightevalModel):
         """Initializes a HuggingFace `AutoModel` and `AutoTokenizer` for evaluation."""
         self.config = config
         self.use_chat_template = uses_chat_template(
-            model_name=config.model_name, override_chat_template=config.override_chat_template
+            model_name=config.model_name,
+            revision=config.revision,
+            override_chat_template=config.override_chat_template,
         )
         self.data_parallel_size = config.data_parallel_size
         self.tensor_parallel_size = config.tensor_parallel_size
+        self.pipeline_parallel_size = config.pipeline_parallel_size
+        self.prefill_context_parallel_size = config.prefill_context_parallel_size
         self._add_special_tokens = config.add_special_tokens if config.add_special_tokens is not None else False
+        # transformers v5 routes models shipping a `tekken.json` to a tokenizer
+        # backend that vLLM's "auto" path can't consume; use vLLM's native
+        # "mistral" tokenizer_mode for those (both the engine and the tokenizer).
+        self._tokenizer_mode = (
+            "mistral"
+            if _model_uses_mistral_tokenizer(config.tokenizer or config.model_name, config.revision)
+            else "auto"
+        )
+        if self._tokenizer_mode == "mistral":
+            logger.info("Detected a Mistral (tekken) model; using tokenizer_mode='mistral'.")
+            # transformers v5 loads these as a MistralCommonBackend tokenizer whose `.chat_template`
+            # is None (the template lives in mistral_common, applied natively), so `uses_chat_template`
+            # above wrongly returned False and would run the model in completion mode — wrong for these
+            # instruct/reasoning models (and it also disables thinking-model detection). They do have a
+            # working chat template, so enable it unless the user explicitly set override_chat_template.
+            if config.override_chat_template is None and not self.use_chat_template:
+                self.use_chat_template = True
+                logger.info(
+                    "Mistral tekken models carry a chat template via mistral_common; enabling "
+                    "use_chat_template (set override_chat_template=False to force completion mode)."
+                )
         self._tokenizer = self._create_auto_tokenizer(config)
 
         self._max_length = (
@@ -227,7 +347,44 @@ class VLLMModel(LightevalModel):
 
         self.pairwise_tokenization = config.pairwise_tokenization
 
-        self.prompt_manager = PromptManager(self.use_chat_template, self.tokenizer, config.system_prompt)
+        self.prompt_manager = PromptManager(
+            use_chat_template=self.use_chat_template,
+            tokenizer=self.tokenizer,
+            system_prompt=config.system_prompt,
+            enable_thinking=config.enable_thinking,
+            chat_template_kwargs=config.chat_template_kwargs,
+        )
+
+        # Decide whether to use two-phase thinking generation, so the reasoning
+        # (<think>...</think>) and the answer are budgeted separately (see _greedy_until).
+        self.is_thinking_model = resolve_is_thinking_model(
+            self.tokenizer,
+            self.use_chat_template,
+            config.enable_thinking,
+            config.generation_parameters.thinking_budget is not None,
+            config.chat_template_kwargs,
+        )
+        # How this model delimits reasoning from answer: ``<think>``/``</think>`` by default, Mistral
+        # ``[THINK]``/``[/THINK]`` when declared as special tokens, or harmony ``analysis``/``final``
+        # channels (e.g. Olala). Drives the two-phase stop/split (see _greedy_until).
+        self.reasoning_spec = resolve_reasoning_spec(self.tokenizer)
+        self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)  # tag pair, for the check below
+        if self.is_thinking_model:
+            logger.info(
+                "Detected a thinking model: reasoning will be generated with a separate budget "
+                f"(thinking_budget={self.config.generation_parameters.thinking_budget or DEFAULT_THINKING_BUDGET}) "
+                f"and max_new_tokens/generation_size will apply only to the answer (reasoning delimiter: "
+                f"{self.reasoning_spec.label})."
+            )
+            # vLLM decodes with skip_special_tokens=True by default, which strips special reasoning
+            # tags (e.g. Mistral [THINK]/[/THINK]) from the text. vLLM can still stop phase 1 on the
+            # tag's token id (see reasoning_stop_config), so that case is handled; fail fast only if
+            # the tag is stripped AND there is no token id to stop on. Channel models already stop on
+            # the <|channel_end|> token id, so they never hit this.
+            if not self.reasoning_spec.is_channel:
+                ensure_reasoning_tags_decodable(
+                    self.tokenizer, self.reasoning_tags, skip_special_tokens=True, token_id_stop_supported=True
+                )
 
         # Initialize cache for tokenization and predictions
         self._cache = SampleCache(config)
@@ -237,13 +394,70 @@ class VLLMModel(LightevalModel):
         return self._tokenizer
 
     def cleanup(self):
-        destroy_model_parallel()
+        # Explicitly shut down the vLLM engine so that its GPU memory is released before
+        # any subsequently loaded engine (e.g. the vLLM LLM-as-judge used by some metrics)
+        # tries to allocate. Relying on `del` alone is not enough: with the vLLM V1 engine
+        # the worker keeps the allocation until the engine core is shut down, and that
+        # teardown can be asynchronous -- so we also wait until the memory is reclaimed.
         if self.model is not None:
-            del self.model
+            try:
+                engine_core = getattr(getattr(self.model, "llm_engine", None), "engine_core", None)
+                if engine_core is not None and hasattr(engine_core, "shutdown"):
+                    engine_core.shutdown()
+                else:
+                    logger.warning(
+                        "Could not find a vLLM engine_core to shut down explicitly "
+                        "(V0 engine or unsupported vLLM version). GPU memory may not be "
+                        "released before the next engine loads."
+                    )
+            except Exception as e:
+                logger.warning(f"Could not explicitly shut down the vLLM engine: {e}")
+
+        destroy_model_parallel()
+        self.model = None  # drops the only strong reference to the LLM object
         gc.collect()
         ray.shutdown()
         destroy_distributed_environment()
         torch.cuda.empty_cache()
+
+        # Wait until the GPU memory is actually freed (engine teardown may be asynchronous),
+        # so the next engine to load sees a clean device instead of failing to allocate.
+        # The free-memory heuristic does not work when the GPU is shared with another process
+        # or on hardware with unified memory (e.g. DGX Spark). Set
+        # LIGHTEVAL_VLLM_SKIP_MEMORY_WAIT=1 to disable the wait in those cases.
+        if os.environ.get("LIGHTEVAL_VLLM_SKIP_MEMORY_WAIT"):
+            return
+        if not torch.cuda.is_available():
+            return
+
+        timeout_s = 60
+        threshold = 0.7
+        device_count = torch.cuda.device_count()
+        per_device = []
+        for _ in range(timeout_s):
+            per_device = [torch.cuda.mem_get_info(d) for d in range(device_count)]
+            valid = [(free, total) for free, total in per_device if total > 0]
+            if not valid:
+                return
+            # Use the *minimum* free-ratio across devices so we do not exit early when
+            # only device 0 has been reclaimed while a tensor-parallel peer is still busy.
+            if min(free / total for free, total in valid) > threshold:
+                return
+            gc.collect()
+            torch.cuda.empty_cache()
+            time.sleep(1)
+
+        usage_str = ", ".join(
+            f"GPU{d}: {free / total:.0%} free" if total > 0 else f"GPU{d}: n/a"
+            for d, (free, total) in enumerate(per_device)
+        )
+        logger.warning(
+            f"vLLM GPU memory was not fully reclaimed within {timeout_s}s after engine "
+            f"shutdown (threshold {threshold:.0%} free; current state: {usage_str}). "
+            "The next engine to load may OOM. "
+            "To skip this wait (e.g. on a GPU shared with another process, or on hardware "
+            "with unified memory like DGX Spark), set LIGHTEVAL_VLLM_SKIP_MEMORY_WAIT=1."
+        )
 
     @property
     def add_special_tokens(self):
@@ -253,7 +467,7 @@ class VLLMModel(LightevalModel):
     def max_length(self) -> int:
         return self._max_length
 
-    def _create_auto_model(self, config: VLLMModelConfig) -> Optional[LLM]:
+    def _create_auto_model(self, config: VLLMModelConfig) -> Optional[LLM]:  # noqa: C901
         """Creates an instance of the pretrained HF model.
 
         Args:
@@ -269,23 +483,75 @@ class VLLMModel(LightevalModel):
             "revision": config.revision + (f"/{config.subfolder}" if config.subfolder is not None else ""),
             "dtype": config.dtype,
             "trust_remote_code": config.trust_remote_code,
+            "tokenizer_mode": self._tokenizer_mode,
             "tensor_parallel_size": config.tensor_parallel_size,
             "pipeline_parallel_size": config.pipeline_parallel_size,
             "max_model_len": self._max_length,
-            "swap_space": 4,
             "seed": int(config.seed),
             "max_num_seqs": int(config.max_num_seqs),
             "max_num_batched_tokens": int(config.max_num_batched_tokens),
-            "enforce_eager": True,
+            "enforce_eager": os.environ.get("LIGHTEVAL_ENFORCE_EAGER", "1").strip().lower()
+            not in ("0", "false", "no"),
         }
+        if os.environ.get("LIGHTEVAL_LIMIT_MM_IMAGE"):
+            self.model_args["limit_mm_per_prompt"] = {"image": int(os.environ["LIGHTEVAL_LIMIT_MM_IMAGE"])}
+        if os.environ.get("LIGHTEVAL_KV_CACHE_DTYPE"):
+            self.model_args["kv_cache_dtype"] = os.environ["LIGHTEVAL_KV_CACHE_DTYPE"]
+        if os.environ.get("LIGHTEVAL_MODEL_IMPL"):
+            # Force vLLM's model implementation (e.g. "transformers" to serve archs whose native vLLM
+            # impl is broken -- Gaperon/Olmo2 with explicit head_dim -- via the HF modeling code on the
+            # vLLM engine). Values: "auto" | "vllm" | "transformers".
+            self.model_args["model_impl"] = os.environ["LIGHTEVAL_MODEL_IMPL"]
+        _hfo = os.environ.get("LIGHTEVAL_HF_OVERRIDES")
+        if _hfo:
+            import json as _json
+
+            self.model_args.setdefault("hf_overrides", {}).update(_json.loads(_hfo))
+        if self._max_length:
+            self.model_args.setdefault("hf_overrides", {})["max_position_embeddings"] = self._max_length
 
         if config.quantization is not None:
             self.model_args["quantization"] = config.quantization
         if config.load_format is not None:
             self.model_args["load_format"] = config.load_format
+        if config.max_images is not None:
+            # Cap (or disable, with 0) the number of images per prompt. Useful to run
+            # a text-only evaluation on a multimodal model without vLLM profiling the
+            # vision tower with dummy images (which can crash on some processors).
+            self.model_args["limit_mm_per_prompt"] = {"image": config.max_images}
+        if config.engine_kwargs:
+            self.model_args.update(config.engine_kwargs)
+
+        if config.prefill_context_parallel_size > 1 or config.decode_context_parallel_size > 1:
+            from importlib.metadata import version as get_package_version
+
+            _VLLM_MIN_VERSION_CP = Version("0.15.0")
+            _vllm_version = Version(get_package_version("vllm"))
+            if _vllm_version < _VLLM_MIN_VERSION_CP:
+                raise ValueError(
+                    f"Context parallelism (prefill_context_parallel_size / decode_context_parallel_size) "
+                    f"requires vllm >= {_VLLM_MIN_VERSION_CP}, but the installed version is {_vllm_version}."
+                )
+            if config.prefill_context_parallel_size > 1:
+                # PCP requires attention backends to set supports_pcp=True. Check this early
+                # to avoid failing after several minutes of model loading.
+                try:
+                    from vllm.v1.attention.backend import AttentionImplBase
+
+                    if not AttentionImplBase.supports_pcp:
+                        raise NotImplementedError(
+                            f"prefill_context_parallel_size > 1 is not supported by any attention "
+                            f"backend in the installed vllm {_vllm_version}. "
+                            f"Consider using tensor_parallel_size or decode_context_parallel_size instead."
+                        )
+                except ImportError:
+                    pass  # older vllm layout; let vllm raise its own error
+                self.model_args["prefill_context_parallel_size"] = config.prefill_context_parallel_size
+            if config.decode_context_parallel_size > 1:
+                self.model_args["decode_context_parallel_size"] = config.decode_context_parallel_size
 
         if config.data_parallel_size > 1:
-            self.model_args["distributed_executor_backend"] = "ray"
+            self.model_args["distributed_executor_backend"] = "mp"
             self._batch_size = "auto"
 
             if self._max_length is None:
@@ -298,25 +564,34 @@ class VLLMModel(LightevalModel):
                 )
             return None
 
-        model = LLM(**self.model_args)
+        model = LLM(**_filter_vllm_kwargs(self.model_args))
 
         # If the max_length can't get extracted from the config, it will be inferred from the model
         # Inferring from the tokenizer will cause vllm to bug for models with mismatches between model
         # config and tk config, like mistralai/Mistral-7B-v0.1
         if self._max_length is None:
-            self._max_length = model.llm_engine.model_config.max_model_len
+            try:
+                self._max_length = model.llm_engine.model_config.max_seq_len_to_capture
+            except AttributeError:
+                self._max_length = model.llm_engine.model_config.max_model_len
 
         return model
 
     def _create_auto_tokenizer(self, config: VLLMModelConfig):
+        # _tokenizer_mode is resolved in __init__; recompute it if this is called on its own.
+        tokenizer_mode = getattr(self, "_tokenizer_mode", None) or (
+            "mistral"
+            if _model_uses_mistral_tokenizer(config.tokenizer or config.model_name, config.revision)
+            else "auto"
+        )
         tokenizer = get_tokenizer(
             config.tokenizer or config.model_name,  # use HF tokenizer for non-HF models, like GGUF model.
-            tokenizer_mode="auto",
+            tokenizer_mode=tokenizer_mode,
             trust_remote_code=config.trust_remote_code,
             revision=config.revision,
         )
-
-        tokenizer.pad_token = tokenizer.eos_token
+        if hasattr(tokenizer, "eos_token"):
+            tokenizer.pad_token = tokenizer.eos_token
         return tokenizer
 
     @cached(SamplingMethod.GENERATIVE)
@@ -333,6 +608,43 @@ class VLLMModel(LightevalModel):
             list[ModelResponse]: list of generated responses.
         """
         return self._greedy_until(docs)
+
+    def _truncate_context(self, inputs: list[list[int]], budget: Optional[int]) -> list[list[int]]:
+        """Left-truncate each context so that context + generation budget fits max_length.
+
+        We prefer not to truncate at all (the prompt/few-shot manager is expected to size the
+        context), so this only kicks in when the model would otherwise overflow. `budget` is the
+        number of tokens generation may add (answer budget, plus reasoning budget for thinking
+        models); when None, only the context itself is bounded.
+        """
+        context_size = len(inputs[0])
+        if self.max_length is None:
+            logger.warning(
+                "The model max_length was not set in the model arguments, so we cannot check if we need to truncate the context."
+            )
+            return inputs
+
+        if budget is not None:
+            if context_size + budget <= self.max_length:
+                return inputs
+            logger.warning(
+                f"{context_size + budget=} which is greater than {self.max_length=}. Truncating context to {self.max_length - budget} tokens."
+            )
+            context_size = self.max_length - budget
+            if context_size < 0:
+                logger.critical(
+                    f"{context_size=} is less than 0, either reduce the max_new_tokens/thinking_budget or increase model max length."
+                )
+                raise ValueError("Context size is less than 0.")
+        else:
+            if context_size <= self.max_length:
+                return inputs
+            logger.warning(
+                f"{context_size=} which is greater than {self.max_length=}. Truncating context to {self.max_length} tokens."
+            )
+            context_size = self.max_length
+
+        return [input[-context_size:] for input in inputs]
 
     def _greedy_until(
         self,
@@ -369,32 +681,40 @@ class VLLMModel(LightevalModel):
             # The choice we go for here is to avoid truncating the prompt if we can, since it
             # should have been managed by the prompt creator/few shot manager if requested by the user.
             inputs = tokenized["input_ids"]
-            context_size = len(inputs[0])
 
-            # left truncate the inputs to the maximum length
-            if self.max_length is None:
-                logger.warning(
-                    "The model max_length was not set in the model arguments, so we cannot check if we need to truncate the context."
-                )
-            elif max_new_tokens is not None:
-                if context_size + max_new_tokens > self.max_length:
-                    logger.warning(
-                        f"{context_size + max_new_tokens=} which is greater than {self.max_length=}. Truncating context to {self.max_length - max_new_tokens} tokens."
-                    )
-                    context_size = self.max_length - max_new_tokens
-                    if context_size < 0:
-                        logger.critical(
-                            f"{context_size=} is less than 0, either reduce the max_new_tokens or increase model max length."
-                        )
-                        raise ValueError("Context size is less than 0.")
-                    inputs = [input[-context_size:] for input in inputs]
+            # For thinking models, max_new_tokens budgets only the answer (after </think>); the
+            # reasoning gets its own budget, and the context must leave room for both phases.
+            if self.is_thinking_model:
+                thinking_budget = self.config.generation_parameters.thinking_budget or DEFAULT_THINKING_BUDGET
+                truncation_budget = thinking_budget + (max_new_tokens or 0)
             else:
-                if context_size > self.max_length:
-                    logger.warning(
-                        f"{context_size=} which is greater than {self.max_length=}. Truncating context to {self.max_length} tokens."
+                thinking_budget = None
+                truncation_budget = max_new_tokens
+
+            inputs = self._truncate_context(inputs, truncation_budget)
+
+            if self.is_thinking_model:
+                # Delimit reasoning via the model's reasoning spec: tag pair (stop on the end tag's
+                # string and/or token id) or harmony channels (stop phase 1 on <|channel_end|>, re-open
+                # the final channel, present the combined text with the canonical </think> delimiter).
+                spec = self.reasoning_spec
+                results.extend(
+                    two_phase_generate(
+                        inputs=inputs,
+                        context=context,
+                        thinking_budget=thinking_budget,
+                        answer_budget=max_new_tokens,
+                        num_samples=num_samples,
+                        generate_fn=self._thinking_generate_fn,
+                        close_tag_ids=spec.between_ids,
+                        end_tag=spec.text_delimiter,
+                        stop_thinking_token_ids=spec.stop_token_ids,
+                        stop_thinking_strings=spec.stop_strings,
+                        trailing_strip_ids=spec.trailing_strip_ids,
+                        trailing_strip_text=spec.trailing_strip_text,
                     )
-                    context_size = self.max_length
-                    inputs = [input[-context_size:] for input in inputs]
+                )
+                continue
 
             vllm_outputs = self._generate(
                 inputs=inputs,
@@ -414,16 +734,58 @@ class VLLMModel(LightevalModel):
                     text=result,
                     output_tokens=list(output_token_ids),
                     input_tokens=input_token_ids,
+                    output_truncated=[out.finish_reason == "length" for out in vllm_output.outputs],
                 )
                 results.append(cur_response)
 
         return dataset.get_original_order(results)
+
+    def _thinking_generate_fn(
+        self,
+        inputs: list[list[int]],
+        max_new_tokens: Optional[int],
+        stop_tokens: list[str],
+        stop_thinking_token_ids: list[int],
+        num_samples: int,
+    ) -> list[list[ThinkingGenSample]]:
+        """Backend primitive for two_phase_generate (see lighteval.models.thinking).
+
+        vLLM already strips the stop string and the stop token id from both the text and the token
+        ids, so the samples it returns satisfy the "exclude the stop sequence" contract without extra
+        work. ``stop_thinking_token_ids`` is only the reasoning end tag; it lets phase 1 stop on a
+        special end tag (e.g. Mistral ``[/THINK]``) that decoding would otherwise strip from the text.
+        It is fed to vLLM's native ``SamplingParams.stop_token_ids`` below.
+        """
+        outputs = self._generate(
+            inputs=inputs,
+            max_new_tokens=max_new_tokens,
+            stop_tokens=stop_tokens,
+            stop_token_ids=stop_thinking_token_ids,
+            returns_logits=False,
+            num_samples=num_samples,
+        )
+        # A phase-1 sample ended on EOS (the model finished its turn) when vLLM reports finish_reason
+        # "stop" with no stop_reason: a stop on the end tag string or token id sets stop_reason to it,
+        # and hitting the budget gives finish_reason "length". See two_phase_generate for how this is
+        # used to skip the answer phase.
+        return [
+            [
+                ThinkingGenSample(
+                    text=sample.text,
+                    token_ids=list(sample.token_ids),
+                    ended_at_eos=(sample.finish_reason == "stop" and sample.stop_reason is None),
+                )
+                for sample in out.outputs
+            ]
+            for out in outputs
+        ]
 
     def _generate(
         self,
         inputs: list[list[int]],
         max_new_tokens: Optional[int] = None,
         stop_tokens: Optional[list[str]] = None,
+        stop_token_ids: Optional[list[int]] = None,
         returns_logits: Optional[bool] = False,
         num_samples: int = 1,
         generate: bool = True,
@@ -435,6 +797,8 @@ class VLLMModel(LightevalModel):
             sampling_params.n = num_samples
             sampling_params.max_tokens = max_new_tokens
             sampling_params.stop = stop_tokens
+            if stop_token_ids:
+                sampling_params.stop_token_ids = stop_token_ids
             sampling_params.logprobs = 1 if returns_logits else 0
             if num_samples > 1 and sampling_params.temperature == 0:
                 raise ValueError(
@@ -450,9 +814,11 @@ class VLLMModel(LightevalModel):
 
         if self.data_parallel_size > 1:
 
-            @ray.remote(num_gpus=self.tensor_parallel_size)
+            @ray.remote(
+                num_gpus=self.tensor_parallel_size * self.pipeline_parallel_size * self.prefill_context_parallel_size
+            )
             def run_inference_one_model(model_args: dict, sampling_params: SamplingParams, requests):
-                llm = LLM(**model_args)
+                llm = LLM(**_filter_vllm_kwargs(model_args))
                 prompts = build_vllm_token_prompts(requests)
                 return llm.generate(prompts=prompts, sampling_params=sampling_params)
 
@@ -484,6 +850,35 @@ class VLLMModel(LightevalModel):
     def loglikelihood(self, docs: list[Doc]) -> list[ModelResponse]:
         return self._loglikelihood_tokens(docs)
 
+    @staticmethod
+    def _has_nan_logprob(input_ids: list[int], output) -> bool:
+        """Whether any prompt logprob of ``input_ids`` came back as NaN."""
+        for token, logprobs in zip(input_ids, output.prompt_logprobs or []):
+            if logprobs is not None and token in logprobs and math.isnan(logprobs[token].logprob):
+                return True
+        return False
+
+    def _rescore_nan_logprobs(self, inputs: list[list[int]], outputs: list) -> list:
+        """Re-score the requests whose prompt logprobs contain NaN, first together, then one by one.
+
+        Some vLLM kernels (seen with hybrid Mamba/MoE models such as Olala) occasionally return NaN
+        for a few requests of a large batch, depending on the batch composition. The same requests
+        score fine in a smaller batch, so only those are re-run.
+        """
+        bad = [i for i, (inp, out) in enumerate(zip(inputs, outputs)) if self._has_nan_logprob(inp, out)]
+        if not bad:
+            return outputs
+        logger.warning(f"{len(bad)}/{len(inputs)} loglikelihood requests returned NaN logprobs; re-scoring them.")
+        for i, out in zip(bad, self._generate([inputs[i] for i in bad], generate=False)):
+            outputs[i] = out
+        for i in bad:
+            if self._has_nan_logprob(inputs[i], outputs[i]):
+                outputs[i] = self._generate([inputs[i]], generate=False)[0]
+        still_bad = sum(self._has_nan_logprob(inputs[i], outputs[i]) for i in bad)
+        if still_bad:
+            raise RuntimeError(f"{still_bad} loglikelihood requests still return NaN logprobs after re-scoring.")
+        return outputs
+
     def _loglikelihood_tokens(
         self,
         docs: list[Doc],
@@ -507,7 +902,10 @@ class VLLMModel(LightevalModel):
                     tokenized_continuations_batch.append(tokenized_continuation)
                     tokenized_contexts_batch.append(tokenized_context)
 
-            outputs = self._generate(inputs, generate=False)
+            # Left truncate the inputs to the maximum length
+            if self.max_length:  # can be None if the model is initialized with ray
+                inputs = [input[-self.max_length :] for input in inputs]
+            outputs = self._rescore_nan_logprobs(inputs, list(self._generate(inputs, generate=False)))
 
             flat_index = 0
             for i, doc in enumerate(split):
@@ -529,7 +927,12 @@ class VLLMModel(LightevalModel):
 
                     continuation_logprobs = []
                     for token, logprobs_at_position in zip(continuation, continuation_prompt_logprobs):
-                        continuation_logprobs.append(logprobs_at_position[token])
+                        # vllm>=0.12 can return None entries for tokens served from the prefix cache.
+                        if logprobs_at_position is None:
+                            continue
+                        logprob = logprobs_at_position[token]
+                        assert logprob.logprob <= 0.0, f"Logprob must be <= 0, got {logprob.logprob}"
+                        continuation_logprobs.append(logprob)
 
                     bool_score = all(logprob.rank == 1 for logprob in continuation_logprobs)
                     continuation_logprobs = [logprob.logprob for logprob in continuation_logprobs]
@@ -583,16 +986,32 @@ class AsyncVLLMModel(VLLMModel):
             "revision": config.revision + (f"/{config.subfolder}" if config.subfolder is not None else ""),
             "dtype": config.dtype,
             "trust_remote_code": config.trust_remote_code,
+            "tokenizer_mode": self._tokenizer_mode,
             "tensor_parallel_size": config.tensor_parallel_size,
             "data_parallel_size": config.data_parallel_size,
             "pipeline_parallel_size": config.pipeline_parallel_size,
             "max_model_len": self._max_length,
-            "swap_space": 4,
             "seed": int(config.seed),
             "max_num_seqs": int(config.max_num_seqs),
             "max_num_batched_tokens": int(config.max_num_batched_tokens),
-            "enforce_eager": True,
+            "enforce_eager": os.environ.get("LIGHTEVAL_ENFORCE_EAGER", "1").strip().lower()
+            not in ("0", "false", "no"),
         }
+        if config.max_images is not None:
+            self.model_args["limit_mm_per_prompt"] = {"image": config.max_images}
+        if os.environ.get("LIGHTEVAL_LIMIT_MM_IMAGE"):
+            self.model_args["limit_mm_per_prompt"] = {"image": int(os.environ["LIGHTEVAL_LIMIT_MM_IMAGE"])}
+        if os.environ.get("LIGHTEVAL_KV_CACHE_DTYPE"):
+            self.model_args["kv_cache_dtype"] = os.environ["LIGHTEVAL_KV_CACHE_DTYPE"]
+        if os.environ.get("LIGHTEVAL_MODEL_IMPL"):
+            self.model_args["model_impl"] = os.environ["LIGHTEVAL_MODEL_IMPL"]  # "auto"|"vllm"|"transformers"
+        _hfo = os.environ.get("LIGHTEVAL_HF_OVERRIDES")
+        if _hfo:
+            import json as _json
+
+            self.model_args.setdefault("hf_overrides", {}).update(_json.loads(_hfo))
+        if config.engine_kwargs:
+            self.model_args.update(config.engine_kwargs)
 
         if config.data_parallel_size > 1:
             self._batch_size = "auto"
@@ -601,7 +1020,10 @@ class AsyncVLLMModel(VLLMModel):
 
         # If the max_length can't get extracted from the config, it will be inferred from the model
         if self._max_length is None:
-            self._max_length = model.model_config.max_model_len
+            try:
+                self._max_length = model.model_config.max_seq_len_to_capture
+            except AttributeError:
+                self._max_length = model.model_config.max_model_len
 
         return model
 

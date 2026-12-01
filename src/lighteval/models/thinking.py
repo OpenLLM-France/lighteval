@@ -1,0 +1,565 @@
+# MIT License
+
+# Copyright (c) 2024 The HuggingFace Team
+
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+"""Backend-agnostic support for thinking (reasoning) models.
+
+Reasoning models emit a private reasoning trace between ``<think>`` and ``</think>`` before
+their answer. If the whole generation shares a single token budget, a long reasoning trace
+truncates the answer. To avoid that, the generative backends generate in **two phases**:
+
+1. the reasoning, with its own ``thinking_budget`` (stopping at ``</think>``), and
+2. the answer, with the task's ``generation_size`` / ``max_new_tokens`` budget,
+
+so ``generation_size`` counts only the answer *after* ``</think>``.
+
+This module holds the parts that do not depend on any one backend: detecting whether a model
+reasons (`detect_thinking_model`) and orchestrating the two phases (`two_phase_generate`). Each
+backend only supplies a small ``generate_fn`` primitive that runs one batch of generation and
+returns normalized samples; the orchestration and recombination live here.
+"""
+
+import logging
+from dataclasses import dataclass
+from typing import Callable, Optional
+
+from lighteval.models.model_output import ModelResponse
+
+
+logger = logging.getLogger(__name__)
+
+
+# Default reasoning tags, used to split reasoning from the answer when the model does not declare
+# its own as special tokens. DeepSeek-R1, Qwen3, ... emit these as plain strings in the template.
+THINK_START_TAG = "<think>"
+THINK_END_TAG = "</think>"
+
+# Reasoning tag pairs that some model families ship as dedicated vocabulary tokens, whether or not
+# they are flagged "special". Their presence in the vocab is a reliable "this is a reasoning model"
+# signal, because such tokens only ship with reasoning checkpoints. Currently: Mistral/Magistral/
+# Ministral reasoning models (``[THINK]``/``[/THINK]``, tekken control tokens from 2507+ releases).
+# NB: these should NOT be flagged *special*, or ``skip_special_tokens`` (on by default in every
+# backend) strips them from the decoded text and breaks the two-phase stop/split (see
+# `reasoning_tags_are_special`).
+DECLARED_REASONING_TAG_PAIRS: list[tuple[str, str]] = [("[THINK]", "[/THINK]")]
+
+# Default reasoning budget (in tokens) for thinking models, used when the model args do not
+# set generation_parameters.thinking_budget. Generous by design: reasoning traces are long.
+DEFAULT_THINKING_BUDGET = 5000
+
+
+def _tokenizer_has_tokens(tokenizer, *tokens: str) -> bool:
+    """Whether the tokenizer knows every given string as a dedicated token (special OR not)."""
+    present: set[str] = set()
+    try:
+        present |= set(tokenizer.get_vocab() or {})  # includes added tokens, special or not
+    except Exception:
+        pass
+    present |= set(getattr(tokenizer, "added_tokens_encoder", {}) or {})
+    present |= set(getattr(tokenizer, "all_special_tokens", []) or [])
+    return all(tok in present for tok in tokens)
+
+
+def declared_reasoning_tags(tokenizer) -> Optional[tuple[str, str]]:
+    """The reasoning tag pair this model ships as dedicated tokens (e.g. Mistral ``[THINK]``), if any.
+
+    Matches whether or not the tokens are flagged *special*: the model is a reasoning model either
+    way, and the tags must stay non-special so they survive decoding (see `reasoning_tags_are_special`).
+    """
+    for start, end in DECLARED_REASONING_TAG_PAIRS:
+        if _tokenizer_has_tokens(tokenizer, start, end):
+            return (start, end)
+    return None
+
+
+def resolve_reasoning_tags(tokenizer) -> tuple[str, str]:
+    """The ``(start, end)`` reasoning tags for this model: its declared dedicated pair if any, else
+    the default ``<think>``/``</think>``. Used for the two-phase stop/split so the tags match what
+    the model actually emits."""
+    return declared_reasoning_tags(tokenizer) or (THINK_START_TAG, THINK_END_TAG)
+
+
+def reasoning_stop_config(tokenizer, end_tag: str) -> tuple[list[int], list[int]]:
+    """How to stop phase-1 reasoning at ``end_tag``, and which ids re-close it between phases.
+
+    Returns ``(close_tag_ids, stop_thinking_token_ids)``, the latter being only the reasoning end
+    tag, never other stop tokens. Two tag families need different stop strategies:
+
+    - **Single dedicated token** (e.g. Mistral ``[/THINK]``, one special token id): decoding with
+      ``skip_special_tokens=True`` strips it from the text, so a *string* stop can never match. Stop
+      on its **token id** instead, and re-close with that same id.
+    - **Several ordinary tokens** (e.g. ``</think>``, which is not a special token): no single id to
+      stop on, but the string survives decoding, so the **string** stop (``two_phase_generate`` passes
+      ``end_tag``) works. Re-close with the tag's normal encoding; no token-id stop.
+    """
+    tid = None
+    try:
+        tid = (tokenizer.get_vocab() or {}).get(end_tag)
+    except Exception:
+        tid = None
+    if tid is not None:
+        return [tid], [tid]
+    return tokenizer.encode(end_tag, add_special_tokens=False), []
+
+
+# --- Channel / harmony reasoning (e.g. OVHaiLLM Olala, gpt-oss) ------------------------------------
+# Some models do not wrap reasoning in <think>…</think> but emit it in a dedicated "analysis" channel
+# and the answer in a "final" channel, delimited by special tokens (<|channel_start|>, <|channel_end|>,
+# <|content|>). Those delimiters are *special* tokens that skip_special_tokens strips from the decoded
+# text, so they cannot be matched as strings. We therefore stop phase-1 reasoning on the
+# <|channel_end|> *token id*, re-prime the final channel for phase 2, and present the combined text
+# with the canonical </think> delimiter so the downstream reasoning-stripping (remove_reasoning_tags /
+# split_reasoning) stays uniform across tag-pair and channel models.
+CHANNEL_START_TOKEN = "<|channel_start|>"
+CHANNEL_END_TOKEN = "<|channel_end|>"
+CHANNEL_CONTENT_TOKEN = "<|content|>"
+REASONING_CHANNEL = "analysis"
+ANSWER_CHANNEL = "final"
+
+
+def _token_id(tokenizer, token: str) -> Optional[int]:
+    try:
+        return (tokenizer.get_vocab() or {}).get(token)
+    except Exception:
+        return None
+
+
+def channel_reasoning_ids(tokenizer) -> Optional[dict]:
+    """Harmony channel-reasoning token ids for this tokenizer, or None if it lacks the channel tokens.
+
+    Returns the channel start/end/content ids plus the encoded ``analysis``/``final`` channel-name ids,
+    enough to stop phase-1 reasoning at the channel boundary and re-prime the answer channel.
+    """
+    start = _token_id(tokenizer, CHANNEL_START_TOKEN)
+    end = _token_id(tokenizer, CHANNEL_END_TOKEN)
+    content = _token_id(tokenizer, CHANNEL_CONTENT_TOKEN)
+    if start is None or end is None or content is None:
+        return None
+    try:
+        analysis = tokenizer.encode(REASONING_CHANNEL, add_special_tokens=False)
+        final = tokenizer.encode(ANSWER_CHANNEL, add_special_tokens=False)
+    except Exception:
+        return None
+    if not analysis or not final:
+        return None
+    return {"start": start, "end": end, "content": content, "analysis": analysis, "final": final}
+
+
+def _prompt_opens_analysis_channel(rendered_prompt: str) -> bool:
+    """Whether a rendered generation prompt primes an *open* ``analysis`` channel (e.g. Olala).
+
+    True when the last channel opened is ``analysis`` and it is not yet closed: the channel analogue
+    of `prompt_primes_thinking`. This drives detection for harmony/channel reasoning models.
+    """
+    idx = rendered_prompt.rfind(CHANNEL_START_TOKEN)
+    if idx == -1:
+        return False
+    tail = rendered_prompt[idx:]
+    return tail.startswith(f"{CHANNEL_START_TOKEN}{REASONING_CHANNEL}{CHANNEL_CONTENT_TOKEN}") and (
+        CHANNEL_END_TOKEN not in tail
+    )
+
+
+@dataclass
+class ReasoningSpec:
+    """How a model delimits reasoning from answer, with the parameters `two_phase_generate` needs.
+
+    Covers both tag-pair reasoning (``<think>``/``</think>``, ``[THINK]``/``[/THINK]``) and harmony
+    channel reasoning (``analysis``/``final``). ``is_channel`` is only informational; the backend
+    passes the remaining fields straight to `two_phase_generate`, which is format-agnostic.
+    """
+
+    is_channel: bool
+    label: str  # for logging: the end tag, or "analysis->final channel"
+    between_ids: list[int]  # appended to the phase-1 tokens: close reasoning + open the answer
+    text_delimiter: str  # inserted between reasoning and answer in the combined decoded text
+    stop_token_ids: list[int]  # phase-1 stop token ids
+    stop_strings: list[str]  # phase-1 stop strings
+    trailing_strip_ids: list[int]  # ids phase-1 may leave trailing, stripped before re-appending
+    trailing_strip_text: str  # text phase-1 may leave trailing, stripped before the delimiter
+
+
+def resolve_reasoning_spec(tokenizer) -> ReasoningSpec:
+    """Build the reasoning-delimiter spec for this model: harmony channels if present, else tag pair."""
+    ch = channel_reasoning_ids(tokenizer)
+    if ch is not None:
+        # Between phases: close the analysis channel and open the final channel.
+        between = [ch["end"], ch["start"], *ch["final"], ch["content"]]
+        return ReasoningSpec(
+            is_channel=True,
+            label=f"{REASONING_CHANNEL}->{ANSWER_CHANNEL} channel",
+            between_ids=between,
+            text_delimiter=THINK_END_TAG,  # canonical delimiter so downstream stripping stays uniform
+            stop_token_ids=[ch["end"]],  # stop phase-1 analysis at <|channel_end|>
+            stop_strings=[],  # the channel delimiters are special tokens: no string to stop on
+            trailing_strip_ids=[ch["end"]],  # phase 1 stops on <|channel_end|> (kept in token_ids)
+            trailing_strip_text="",  # that delimiter is a special token, never in the decoded text
+        )
+    tags = resolve_reasoning_tags(tokenizer)
+    close_tag_ids, stop_token_ids = reasoning_stop_config(tokenizer, tags[1])
+    return ReasoningSpec(
+        is_channel=False,
+        label=tags[1],
+        between_ids=close_tag_ids,
+        text_delimiter=tags[1],
+        stop_token_ids=stop_token_ids,
+        stop_strings=[tags[1]],
+        trailing_strip_ids=close_tag_ids,
+        trailing_strip_text=tags[1],
+    )
+
+
+def reasoning_tags_are_special(tokenizer, tags: tuple[str, str]) -> bool:
+    """Whether both tags are flagged as *special* tokens.
+
+    When they are, decoding with ``skip_special_tokens=True`` (the default in every generative
+    backend) strips them from the output text, so the phase-1 stop (matched on the tag string) and
+    the downstream reasoning-tag stripping both fail silently. Such a model needs its reasoning tags
+    made non-special, or the output decoded with ``skip_special_tokens=False``.
+    """
+    special = set(getattr(tokenizer, "all_special_tokens", []) or [])
+    return all(tag in special for tag in tags)
+
+
+def ensure_reasoning_tags_decodable(
+    tokenizer, tags: tuple[str, str], skip_special_tokens: bool, token_id_stop_supported: bool = False
+) -> None:
+    """Raise if two-phase thinking generation cannot delimit the reasoning from the answer.
+
+    Called when the model is a thinking model. The phase-1 stop works if **either**:
+    - the end tag survives decoding (not special, or ``skip_special_tokens=False``) -> string stop, or
+    - the backend can stop on the end tag's **token id** and such an id exists (e.g. Mistral
+      ``[/THINK]``) -> token-id stop, which is robust to the tag being stripped from the text.
+
+    If neither holds (the tag is stripped from the decoded text and we cannot fall back to a token-id
+    stop), two-phase would silently score the reasoning as the answer -> fail fast with guidance.
+    """
+    if not (skip_special_tokens and reasoning_tags_are_special(tokenizer, tags)):
+        return  # the tag survives decoding -> string stop works
+    _, stop_thinking_token_ids = reasoning_stop_config(tokenizer, tags[1])
+    if token_id_stop_supported and stop_thinking_token_ids:
+        return  # robust token-id stop will handle the stripped tag
+    raise ValueError(
+        f"Reasoning tags {tags} are registered as special tokens, so decoding with "
+        "skip_special_tokens=True strips them from the generated text and two-phase thinking "
+        "generation cannot work here (the reasoning is never delimited from the answer). Use the vLLM "
+        "backend (which stops on the tag's token id), make these tags non-special in the tokenizer, or "
+        "run with skip_special_tokens=False."
+    )
+
+
+@dataclass
+class ThinkingGenSample:
+    """One generated sample as returned by a backend's ``generate_fn``.
+
+    ``text`` and ``token_ids`` should *exclude* the stop sequence (``</think>``); the orchestrator
+    appends it once. If a backend leaves a trailing end tag in either (e.g. vLLM keeps the stop token
+    in ``token_ids`` but strips it from ``text``), the orchestrator drops one before re-appending, so
+    it ends up present exactly once in both.
+
+    ``ended_at_eos`` is True when phase-1 generation stopped because the model emitted EOS (it ended
+    its turn), as opposed to stopping at the reasoning end tag or the thinking budget. A backend that
+    cannot tell leaves it False. When True, the sample is already a complete response (reasoning and
+    answer) and the orchestrator returns it as-is, with no end tag appended and no answer phase.
+    """
+
+    text: str
+    token_ids: list[int]
+    ended_at_eos: bool = False
+
+
+# A backend generation primitive: given a batch of pre-tokenized prompts, a max number of new
+# tokens, the stop strings, the reasoning end-tag token id(s) to also stop on (``stop_thinking_token_ids``:
+# only the reasoning end tag, and empty unless it is a single dedicated token, e.g. Mistral
+# ``[/THINK]``), and the number of samples per prompt, return one list of samples per prompt (outer
+# list aligned with ``inputs``; inner list has ``num_samples`` entries).
+GenerateFn = Callable[[list[list[int]], Optional[int], list[str], list[int], int], list[list[ThinkingGenSample]]]
+
+
+def prompt_primes_thinking(rendered_prompt: str, tags: tuple[str, str] = (THINK_START_TAG, THINK_END_TAG)) -> bool:
+    """Whether a rendered generation prompt primes an *open* reasoning block.
+
+    A thinking model's generation prompt ends inside an unclosed start tag (e.g. DeepSeek-R1
+    primes ``<think>\\n``), so the model must emit the end tag before its answer. This must NOT
+    fire on templates that merely reference the start tag when formatting *previous* assistant
+    turns but never open one for generation (e.g. OpenLLM-France/Luciole-1B-Instruct-1.1), nor on
+    templates that emit an already-closed empty ``<think></think>`` block when reasoning is
+    disabled (e.g. Qwen3 with enable_thinking=False). We therefore require the last start tag
+    to have no matching end tag after it.
+    """
+    start_tag, end_tag = tags
+    idx = rendered_prompt.rfind(start_tag)
+    if idx == -1:
+        return False
+    return end_tag not in rendered_prompt[idx:]
+
+
+def detect_thinking_model(  # noqa: C901
+    tokenizer, use_chat_template: bool, enable_thinking: Optional[bool], chat_template_kwargs: Optional[dict] = None
+) -> bool:
+    """Decide from the tokenizer chat template whether the model reasons before answering.
+
+    We look for any of three signals:
+
+    0. **Ships reasoning tokens** (e.g. Mistral/Magistral/Ministral ``[THINK]``/``[/THINK]``):
+       these dedicated vocabulary tokens (special or not) only ship with reasoning checkpoints, so
+       their presence is itself the signal. This is the *only* reliable cue for such models, because
+       they self-emit the tags; nothing is primed in the prompt and there is no toggle. It is
+       vocab-based, so it does not need an HF ``chat_template`` and works for vLLM's Mistral/tekken
+       tokenizer (which has no ``chat_template`` attribute), hence checked before that guard.
+    1. **Primes an open start tag** (e.g. DeepSeek-R1): the configured generation prompt ends inside
+       an unclosed ``<think>`` (`prompt_primes_thinking`), so the model must reason first.
+    2. **Toggle-responsive template** (e.g. Qwen3): turning thinking *off* changes the generation
+       prompt around the ``<think>`` tag: Qwen3 injects an empty ``<think></think>`` to *suppress*
+       reasoning when ``enable_thinking=False`` and omits it when enabled. If the on/off renders
+       differ and involve ``<think>``, the model reasons when thinking is enabled. This catches
+       models that emit ``<think>`` themselves rather than priming it in the prompt.
+
+    Templates that merely mention ``<think>`` when re-encoding past assistant turns but render the
+    *same* generation prompt regardless of ``enable_thinking`` (e.g. OpenLLM-France/Luciole-1B-
+    Instruct-1.1) match no signal and are correctly treated as non-thinking. The fundamental limit:
+    a checkpoint that self-emits ``<think>`` as a *plain string* (no special token) while sharing
+    such a template is indistinguishable from a non-thinking sibling, and runs single-phase.
+    """
+    if not use_chat_template:
+        return False
+
+    # Signal 0: the model ships dedicated reasoning tokens (e.g. Mistral [THINK]/[/THINK]), special
+    # or not. Structural evidence that the model reasons, so (like signal 1) it fires regardless of
+    # ``enable_thinking``: such models self-emit the tags and have no toggle to suppress. Vocab-based,
+    # so it runs *before* the chat_template guard below: the Mistral/tekken tokenizer has no HF
+    # ``chat_template`` attribute, and bailing out there would miss these models.
+    if declared_reasoning_tags(tokenizer) is not None:
+        return True
+
+    # Signals 1-2 render the chat template, so a tokenizer without one cannot be probed further.
+    if getattr(tokenizer, "chat_template", None) is None:
+        return False
+
+    tags = resolve_reasoning_tags(tokenizer)
+    # chat_template_kwargs take precedence over the enable_thinking model arg (as in the prompt manager).
+    if chat_template_kwargs and chat_template_kwargs.get("enable_thinking") is not None:
+        enable_thinking = bool(chat_template_kwargs["enable_thinking"])
+
+    def _render(et: Optional[bool]) -> str:
+        # Render exactly as the eval will: forward the same chat_template_kwargs (e.g.
+        # reasoning_effort) so a template that only primes <think> in a given reasoning mode is
+        # detected in that mode. Needed for models that gate reasoning on a template kwarg rather than
+        # enable_thinking (e.g. Bielik's reasoning_effort).
+        extra = {**(chat_template_kwargs or {}), **({"enable_thinking": et} if et is not None else {})}
+        return tokenizer.apply_chat_template(
+            [{"role": "user", "content": ""}],
+            tokenize=False,
+            add_generation_prompt=True,
+            **extra,
+        )
+
+    # Signal 0b: harmony channel reasoning (e.g. OVHaiLLM Olala, gpt-oss): the configured generation
+    # prompt primes an open ``analysis`` channel. Detected by rendering, since the channel delimiters
+    # are special tokens; forwarding chat_template_kwargs lets a template that gates reasoning on, e.g.,
+    # reasoning_effort be probed in its configured mode (and disabled via reasoning_effort stays off).
+    if channel_reasoning_ids(tokenizer) is not None:
+        try:
+            if _prompt_opens_analysis_channel(_render(enable_thinking)):
+                return True
+        except Exception:
+            pass
+
+    # Signal 1: the configured generation prompt primes an open start tag.
+    try:
+        rendered_cfg = _render(enable_thinking)
+    except Exception:
+        try:
+            rendered_cfg = _render(None)
+        except Exception as e:
+            logger.warning(f"Could not render chat template to detect a thinking model: {e}")
+            return False
+    if prompt_primes_thinking(rendered_cfg, tags):
+        return True
+
+    # The user explicitly disabled reasoning: honour it for the toggle probe below.
+    if enable_thinking is False:
+        return False
+
+    # Signal 2: a thinking-mode template renders a different generation prompt when reasoning is
+    # turned off (Qwen3 injects an empty <think></think> to suppress it). If on/off differ around
+    # the start tag, the model reasons when thinking is enabled (the configured/default mode).
+    try:
+        rendered_on = _render(True)
+        rendered_off = _render(False)
+    except Exception:
+        # Template does not support the enable_thinking toggle -> no signal-2 evidence.
+        return False
+    return rendered_on != rendered_off and (tags[0] in rendered_off or tags[0] in rendered_on)
+
+
+def resolve_is_thinking_model(
+    tokenizer,
+    use_chat_template: bool,
+    enable_thinking: Optional[bool],
+    thinking_budget_is_set: bool,
+    chat_template_kwargs: Optional[dict] = None,
+) -> bool:
+    """Whether to use two-phase thinking generation for this model.
+
+    Decided only by whether the model reasons in this configuration (`detect_thinking_model`, which
+    takes ``enable_thinking`` and ``chat_template_kwargs`` into account). A ``thinking_budget`` does
+    not turn two-phase on: it only sets the reasoning budget when the model does reason, and is
+    ignored (with a warning) otherwise, e.g. when reasoning is disabled through the chat template.
+    """
+    is_thinking = detect_thinking_model(tokenizer, use_chat_template, enable_thinking, chat_template_kwargs)
+    if thinking_budget_is_set and not is_thinking:
+        logger.warning(
+            "thinking_budget is set but the model does not reason in this configuration: "
+            "it is ignored and generation runs in a single phase (capped by the answer budget)."
+        )
+    return is_thinking
+
+
+def two_phase_generate(
+    *,
+    inputs: list[list[int]],
+    context: list[str],
+    thinking_budget: int,
+    answer_budget: Optional[int],
+    num_samples: int,
+    generate_fn: GenerateFn,
+    close_tag_ids: list[int],
+    end_tag: str = THINK_END_TAG,
+    stop_thinking_token_ids: Optional[list[int]] = None,
+    stop_thinking_strings: Optional[list[str]] = None,
+    trailing_strip_ids: Optional[list[int]] = None,
+    trailing_strip_text: Optional[str] = None,
+) -> list[ModelResponse]:
+    """Two-phase generation for thinking models, shared by every generative backend.
+
+    Phase 1 generates the reasoning, stopping at the end tag, at ``thinking_budget`` tokens, or when
+    the model ends its turn with EOS. A sample that ended on EOS is already a complete response and is
+    returned as-is (no end tag appended, no answer phase) -- appending ``</think>`` there would mark
+    the whole output as reasoning and the downstream reasoning-stripping would then discard the
+    answer. Otherwise the end tag is re-appended (closing a reasoning that hit the budget, and
+    restoring the tag the stop condition strips) and phase 2 generates the answer with
+    ``answer_budget`` tokens. The returned text/tokens concatenate both phases, so downstream
+    reasoning-tag stripping and the details logs see the full generation.
+
+    ``generate_fn`` is the backend primitive (see `GenerateFn`); ``end_tag`` is the reasoning end
+    tag (``</think>`` or e.g. Mistral ``[/THINK]``) and ``close_tag_ids`` are its token ids for
+    this tokenizer. ``stop_thinking_token_ids`` lets phase 1 stop on the end tag's token id instead
+    of its string, needed when the tag is a special token that decoding strips from the text
+    (Mistral); empty for string tags (``</think>``). See `reasoning_stop_config`.
+    """
+    stop_thinking_token_ids = list(stop_thinking_token_ids or [])
+    # Defaults reproduce the tag-pair behavior: stop on the end tag string, strip a trailing end tag.
+    # Channel models decouple these (stop on <|channel_end|>'s id, re-open the final channel) via the
+    # explicit params below.
+    stop_thinking_strings = [end_tag] if stop_thinking_strings is None else list(stop_thinking_strings)
+    trailing_strip_ids = close_tag_ids if trailing_strip_ids is None else list(trailing_strip_ids)
+    trailing_strip_text = end_tag if trailing_strip_text is None else trailing_strip_text
+    # Phase 1: reasoning, stopped at the reasoning boundary (by string and/or by token id), at the
+    # budget, or when the model ends its turn with EOS.
+    thinking_samples = generate_fn(
+        inputs, thinking_budget, stop_thinking_strings, stop_thinking_token_ids, num_samples
+    )
+
+    # Flatten the phase-1 samples, remembering which doc each belongs to.
+    flat_doc: list[int] = []
+    flat_samples: list[ThinkingGenSample] = []
+    samples_per_doc: list[int] = []
+    for i, samples in enumerate(thinking_samples):
+        samples_per_doc.append(len(samples))
+        for sample in samples:
+            flat_doc.append(i)
+            flat_samples.append(sample)
+
+    # Decide per sample whether an answer phase is needed. A sample whose phase 1 ended on EOS is
+    # already complete (the model finished its turn, answer included): keep it as-is, with no end tag
+    # and no phase 2. Only samples that stopped at the end tag (ready to answer) or hit the thinking
+    # budget (truncated reasoning, force-closed) get an answer phase.
+    thinking_texts: list[str] = []
+    thinking_tokens: list[list[int]] = []
+    reasoning_truncated: list[bool] = []
+    phase2_index: list[Optional[int]] = []  # position of this sample in answer_samples, or None
+    phase2_inputs: list[list[int]] = []
+    for sample, i in zip(flat_samples, flat_doc):
+        if sample.ended_at_eos:
+            thinking_texts.append(sample.text)
+            thinking_tokens.append(list(sample.token_ids))
+            reasoning_truncated.append(False)
+            phase2_index.append(None)
+        else:
+            # Close the reasoning and open the answer once (also force-closes a reasoning that hit the
+            # budget). Strip the trailing phase-1 stop first: vLLM keeps the stop token in token_ids
+            # (not in text), and doubling it would corrupt the answer-phase context.
+            raw_tokens = list(sample.token_ids)
+            if trailing_strip_ids and raw_tokens[-len(trailing_strip_ids) :] == trailing_strip_ids:
+                raw_tokens = raw_tokens[: -len(trailing_strip_ids)]
+            raw_text = (
+                sample.text[: -len(trailing_strip_text)]
+                if (trailing_strip_text and sample.text.endswith(trailing_strip_text))
+                else sample.text
+            )
+            text = raw_text + end_tag
+            tokens = raw_tokens + close_tag_ids
+            thinking_texts.append(text)
+            thinking_tokens.append(tokens)
+            # Budget was measured against the raw phase-1 length (before the strip).
+            reasoning_truncated.append(len(sample.token_ids) >= thinking_budget)
+            phase2_index.append(len(phase2_inputs))
+            phase2_inputs.append(list(inputs[i]) + tokens)
+
+    # Phase 2: answer, continuing after the (now closed) reasoning. One sample each, since the
+    # reasoning that precedes it is already fixed. Skipped entirely when every sample ended on EOS.
+    answer_samples = generate_fn(phase2_inputs, answer_budget, [], [], 1) if phase2_inputs else []
+
+    responses: list[ModelResponse] = []
+    flat = 0
+    for i, n in enumerate(samples_per_doc):
+        texts: list[str] = []
+        token_ids: list[list[int]] = []
+        answer_truncated: list[bool] = []
+        reason_truncated: list[bool] = []
+        for _ in range(n):
+            j = phase2_index[flat]
+            if j is None:
+                # EOS-complete sample: the phase-1 output is the whole response.
+                texts.append(thinking_texts[flat])
+                token_ids.append(thinking_tokens[flat])
+                answer_truncated.append(False)
+                reason_truncated.append(False)
+            else:
+                answer = answer_samples[j][0]
+                texts.append(thinking_texts[flat] + answer.text)
+                token_ids.append(thinking_tokens[flat] + list(answer.token_ids))
+                # Keep the two budgets separate: the answer phase vs the reasoning phase.
+                answer_truncated.append(bool(answer_budget is not None and len(answer.token_ids) >= answer_budget))
+                reason_truncated.append(reasoning_truncated[flat])
+            flat += 1
+        responses.append(
+            ModelResponse(
+                input=context[i],
+                text=texts,
+                output_tokens=token_ids,
+                input_tokens=list(inputs[i]),
+                output_truncated=answer_truncated,
+                reasoning_truncated=reason_truncated,
+            )
+        )
+    return responses

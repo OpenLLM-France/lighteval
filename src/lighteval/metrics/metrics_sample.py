@@ -55,7 +55,7 @@ from lighteval.metrics.utils.judge_utils import get_judge_prompt_simpleqa, proce
 from lighteval.metrics.utils.llm_as_judge import JudgeLM
 from lighteval.models.model_output import ModelResponse
 from lighteval.tasks.requests import Doc
-from lighteval.utils.utils import as_list, safe_divide
+from lighteval.utils.utils import as_list, safe_divide, split_reasoning
 
 
 logger = logging.getLogger(__name__)
@@ -71,11 +71,70 @@ class SampleLevelComputation(ABC):
         attr_strs = []
         for k, v in attrs.items():
             if callable(v):
-                val_str = v.__name__
+                val_str = getattr(v, "__name__", type(v).__name__)
             else:
                 val_str = str(v)
             attr_strs.append(f"{k}={val_str}")
         return f"{self.__class__.__name__}({', '.join(attr_strs)})"
+
+
+class GenerationTruncated(SampleLevelComputation):
+    """Fraction of a sample's generations that were cut off at a token budget.
+
+    Reads a boolean-per-generation flag from the ``ModelResponse`` (``attribute``), set at generation
+    time by the backends that can tell: vLLM / SGLang (native finish reason) and the shared two-phase
+    thinking path. ``attribute="output_truncated"`` tracks the answer (or, for a plain generative
+    call, the whole generation) hitting its budget; ``attribute="reasoning_truncated"`` tracks a
+    thinking model's reasoning phase hitting ``thinking_budget``. Backends that do not populate the
+    flag report 0.0. Aggregated with the mean -> the fraction of truncated generations.
+    """
+
+    def __init__(self, attribute: str = "output_truncated"):
+        self.attribute = attribute
+
+    def compute(self, model_response: ModelResponse, doc: Doc, **kwargs) -> float:
+        flags = getattr(model_response, self.attribute, None) or []
+        return (sum(1 for f in flags if f) / len(flags)) if flags else 0.0
+
+
+# Repetition-loop heuristic (ported from the OpenLLM-BPI truncation_loops analysis): the text ends in
+# a loop when its last W characters (W in 40/80/160/320) recur at least 3 times within its last 3000
+# characters. End-anchored and literal, so it is a lower bound (misses paraphrased loops).
+_LOOP_TAIL = 3000
+_LOOP_WINDOWS = (40, 80, 160, 320)
+_LOOP_MIN_REPEATS = 3
+
+
+def _ends_in_loop(text: str) -> bool:
+    tail = text[-_LOOP_TAIL:]
+    if len(tail) < 500:
+        return False
+    return any(tail.count(tail[-w:]) >= _LOOP_MIN_REPEATS for w in _LOOP_WINDOWS)
+
+
+class GenerationLoop(SampleLevelComputation):
+    """Fraction of a sample's generations whose reasoning or answer ends in a repetition loop.
+
+    The raw generation text is split on the first reasoning end tag (``</think>`` or ``[/THINK]``):
+    ``part="reasoning"`` checks the text before it, ``part="answer"`` the text after (or the whole
+    generation when there is no end tag). The loop test is the cheap end-anchored heuristic in
+    ``_ends_in_loop``. Uses the raw ``text`` (not the reasoning-stripped ``text_post_processed``) so
+    the reasoning is still available for ``part="reasoning"``. Aggregated with the mean.
+    """
+
+    def __init__(self, part: str = "answer"):
+        self.part = part
+
+    def compute(self, model_response: ModelResponse, doc: Doc, **kwargs) -> float:
+        texts = getattr(model_response, "text", None) or []
+        if not texts:
+            return 0.0
+        hits = []
+        for text in texts:
+            reasoning, answer = split_reasoning(str(text))
+            segment = reasoning if self.part == "reasoning" else answer
+            hits.append(1.0 if _ends_in_loop(segment) else 0.0)
+        return sum(hits) / len(hits)
 
 
 class ExactMatches(SampleLevelComputation):
@@ -762,6 +821,39 @@ class Faithfulness(SampleLevelComputation):
         return self.summac.score_one(inp, prediction)["score"]
 
 
+class RULER(SampleLevelComputation):
+    def __init__(
+        self,
+        aggregation_method="any",
+    ):
+        """RULER exact match class.
+
+        Args:
+            aggregation_method (str, optional): Method to aggregate multiple golds. Can be 'any' or 'all'. Defaults to 'any'.
+        """
+        if aggregation_method not in ["any", "all"]:
+            raise ValueError(f"aggregation_method must be one of 'any' or 'all'. Was {aggregation_method} instead.")
+        self.aggregation_method = aggregation_method
+
+    def compute(self, doc: Doc, model_response: ModelResponse, **kwargs) -> float:
+        """Computes the metric over a list of golds and predictions for one single sample.
+
+        Args:
+            doc (Doc): The document containing gold references.
+            model_response (ModelResponse): The model's response containing predictions.
+            **kwargs: Additional keyword arguments.
+
+        Returns:
+            float: Aggregated score over the current sample's items.
+        """
+        golds = doc.get_golds()
+        predictions = model_response.final_text
+        if self.aggregation_method == "any":
+            return max(1.0 if r.lower() in predictions[0].lower() else 0.0 for r in golds)
+        elif self.aggregation_method == "all":
+            return sum(1.0 if r.lower() in predictions[0].lower() else 0.0 for r in golds) / len(golds)
+
+
 class BLEURT(SampleLevelComputation):
     def __init__(self):
         """Creates a BLEURT scorer using a light bleurt-tiny-512 model.
@@ -825,7 +917,10 @@ class BLEU(SampleLevelComputation):
         """
         import nltk
 
-        nltk.download("punkt_tab")
+        try:  # punkt_tab is preloaded in NLTK_DATA; only hit the network if genuinely missing. This
+            nltk.data.find("tokenizers/punkt_tab")  # runs per sample, so an unconditional download()
+        except LookupError:  # would hang the whole job for ~30min on offline compute nodes (no network).
+            nltk.download("punkt_tab")
         golds = doc.get_golds()
         predictions = model_response.final_text
         return np.mean([self._bleu_score(golds, p) for p in predictions])
@@ -980,10 +1075,17 @@ class JudgeLLM(SampleLevelComputation):
 
             case "transformers" | "vllm":
                 logger.debug("Checking availability of Transformers or VLLM model")
-                api = HfApi()
-                models = api.list_models(model_name=judge_model_name)
-                if not models:
-                    raise ValueError(f"{judge_model_name} not found on Hugging Face Hub")
+                # HfApi().list_models() is a live Hub API call that ignores HF_HUB_OFFLINE and hangs
+                # indefinitely on offline compute nodes (e.g. Adastra), stalling the whole run at
+                # "COMPUTING METRICS". Skip this existence check when offline — the judge weights are
+                # already in the local HF cache, so the check is unnecessary there.
+                if os.environ.get("HF_HUB_OFFLINE", "").lower() in ("1", "true", "yes"):
+                    logger.debug("HF_HUB_OFFLINE set — skipping the Hub availability check for the judge model")
+                else:
+                    api = HfApi()
+                    models = api.list_models(search=judge_model_name)
+                    if not models:
+                        raise ValueError(f"{judge_model_name} not found on Hugging Face Hub")
 
             case _:
                 raise ValueError(f"{judge_backend} is not a valid backend for llm as a judge metric")
@@ -1454,3 +1556,142 @@ class GPassAtK(SamplingMetric, SampleLevelComputation):
 
     def num_samples(self):
         return self.n if self.n is not None else self.k
+
+
+class COMETMetric(SampleLevelComputation):
+    def __init__(
+        self,
+        model_name: str = "Unbabel/wmt22-comet-da",
+        source_column: str = "source",
+        batch_size: int = 8,
+        gpus: int | None = None,
+        accelerator: str | None = None,
+    ):
+        """COMET metric for machine translation evaluation.
+
+        Args:
+            model_name (str): Name of the COMET model to use.
+            source_column (str): Key in doc.specific containing the source text.
+            batch_size (int): Batch size for COMET model inference.
+            gpus (int | None): Number of GPUs to use. None -> auto (1 if CUDA is available, else 0).
+            accelerator (str | None): "cpu" or "cuda". None -> auto ("cuda" if available, else "cpu").
+                                       MPS is not supported. (COMET on CPU is ~100x slower.)
+        """
+        if accelerator == "mps":
+            raise ValueError("MPS is not supported for COMET")
+        # Default to GPU when available: on a GPU node this metric is otherwise silently run on CPU
+        # (Lightning: "GPU available, used: False") and scoring a full test set takes hours instead of minutes.
+        import torch as _torch
+
+        _cuda = _torch.cuda.is_available()
+        if gpus is None:
+            gpus = 1 if _cuda else 0
+        if accelerator is None:
+            accelerator = "cuda" if _cuda else "cpu"
+
+        self.model_name = model_name
+        self.source_column = source_column
+        self.batch_size = batch_size
+        self.gpus = gpus
+        self.accelerator = accelerator
+        self._model = None
+
+    def compute(self, doc: Doc, model_response: ModelResponse, **kwargs) -> float:
+        """Computes the COMET score for a single translation.
+
+        Args:
+            doc (Doc): The document containing gold references and source text in doc.specific.
+            model_response (ModelResponse): The model's response containing predictions.
+            **kwargs: Unused; kept for compatibility with the metric compute signature.
+
+        Returns:
+            float: COMET score scaled to 0-100 (higher is better).
+        """
+        if self._model is None:
+            from comet import download_model, load_from_checkpoint
+
+            logger.info(f"Loading COMET model {self.model_name}...")
+            model_path = download_model(self.model_name)
+            self._model = load_from_checkpoint(model_path)
+
+        source = doc.specific[self.source_column]
+        prediction = model_response.final_text[0]
+        reference = doc.get_golds()[0]
+
+        data = [{"src": source, "mt": prediction, "ref": reference}]
+        output = self._model.predict(
+            data,
+            batch_size=self.batch_size,
+            gpus=self.gpus,
+            accelerator=self.accelerator,
+            # num_workers=0 -> single-process DataLoader. With workers>0, COMET's Trainer pickles the
+            # model to the worker, and on GPU the model carries an unpicklable forward hook
+            # ("output_capturing_hook", a ROCm-container artifact) -> PicklingError. Also no benefit
+            # from workers here since we predict one sample at a time.
+            num_workers=0,
+            progress_bar=False,
+        )
+        return output.scores[0] * 100
+
+
+class MetricXMetric(SampleLevelComputation):
+    def __init__(
+        self,
+        model_name: str = "google/metricx-24-hybrid-large-v2p6",
+        tokenizer_name: str = "google/mt5-large",
+        source_column: str = "source",
+        batch_size: int = 8,
+        device: str | None = None,
+    ):
+        """MetricX metric for machine translation evaluation.
+
+        Args:
+            model_name (str): Name of the MetricX model to use.
+            tokenizer_name (str): Name of the tokenizer to use.
+            source_column (str): Key in doc.specific containing the source text.
+            batch_size (int): Batch size for tokenization.
+            device (str | None): "cpu" or "cuda". None -> auto ("cuda" if available, else "cpu").
+                                 MetricX is a 3.7B MT5 -> CPU scoring a full test set takes hours.
+        """
+        # Default to GPU when available (see COMETMetric): avoids silently running the 3.7B model on CPU.
+        if device is None:
+            import torch as _torch
+
+            device = "cuda" if _torch.cuda.is_available() else "cpu"
+        self.model_name = model_name
+        self.tokenizer_name = tokenizer_name
+        self.source_column = source_column
+        self.batch_size = batch_size
+        self.device = device
+        self._model = None
+        self._tokenizer = None
+
+    def compute(self, doc: Doc, model_response: ModelResponse, **kwargs) -> float:
+        """Computes the MetricX score for a single translation.
+
+        Args:
+            doc (Doc): The document containing gold references and source text in doc.specific.
+            model_response (ModelResponse): The model's response containing predictions.
+            **kwargs: Unused; kept for compatibility with the metric compute signature.
+
+        Returns:
+            float: MetricX score (lower is better, typically 0-25).
+        """
+        if self._model is None:
+            from lighteval.metrics.imports.metricx_model import MetricXModel
+
+            logger.info(f"Loading MetricX model {self.model_name}...")
+            self._model = MetricXModel(self.model_name, device=self.device)
+            self._tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
+
+        source = doc.specific[self.source_column]
+        prediction = model_response.final_text[0]
+        reference = doc.get_golds()[0]
+
+        input_text = f"candidate: {prediction} reference: {reference} source: {source}"
+        inputs = self._tokenizer(input_text, return_tensors="pt", truncation=True, max_length=1024)
+        # MetricX requires removing the EOS token appended by the tokenizer
+        input_ids = inputs["input_ids"][:, :-1].to(self.device)
+        attention_mask = inputs["attention_mask"][:, :-1].to(self.device)
+
+        return self._model.predict(input_ids, attention_mask).item()

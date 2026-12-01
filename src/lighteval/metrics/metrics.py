@@ -32,16 +32,20 @@ from lighteval.metrics.dynamic_metrics import MultilingualExtractiveMatchMetric
 from lighteval.metrics.harness_compatibility.drop import DropMetrics
 from lighteval.metrics.harness_compatibility.truthful_qa import TruthfulqaMCMetrics
 from lighteval.metrics.metrics_corpus import (
+    CorpusLevelCOMET,
     CorpusLevelF1Score,
+    CorpusLevelMetricX,
     CorpusLevelPerplexityMetric,
     CorpusLevelTranslationMetric,
     MatthewsCorrCoef,
+    MTSourcePreparator,
 )
 from lighteval.metrics.metrics_sample import (
     BLEU,
     BLEURT,
     MRR,
     ROUGE,
+    RULER,
     AccGoldLikelihood,
     AvgAtN,
     BertScore,
@@ -49,6 +53,8 @@ from lighteval.metrics.metrics_sample import (
     Extractiveness,
     F1_score,
     Faithfulness,
+    GenerationLoop,
+    GenerationTruncated,
     GPassAtK,
     JudgeLLMSimpleQA,
     LoglikelihoodAcc,
@@ -207,7 +213,6 @@ class Metrics(Enum):
         corpus_level_fn=np.mean,
         higher_is_better=True,
     )
-
     bleurt = SampleLevelMetric(
         metric_name="bleurt",
         sample_level_fn=BLEURT(),
@@ -234,6 +239,13 @@ class Metrics(Enum):
         sample_level_fn=GenerativePreparator(),
         category=SamplingMethod.GENERATIVE,
         corpus_level_fn=CorpusLevelTranslationMetric("chrf++"),
+        higher_is_better=True,
+    )
+    comet = CorpusLevelMetric(
+        metric_name="comet",
+        sample_level_fn=MTSourcePreparator(),  # cheap: emit (source, gold, pred) per sample
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=CorpusLevelCOMET(),  # batched, GPU: one predict() over the whole set
         higher_is_better=True,
     )
     copyright = SampleLevelMetricGrouping(
@@ -372,6 +384,34 @@ class Metrics(Enum):
         corpus_level_fn=np.mean,
         higher_is_better=True,
     )
+    generation_truncated = SampleLevelMetric(
+        metric_name="truncation_rate",
+        sample_level_fn=GenerationTruncated(attribute="output_truncated"),
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=np.mean,
+        higher_is_better=False,
+    )
+    thinking_truncation = SampleLevelMetric(
+        metric_name="thinking_truncation_rate",
+        sample_level_fn=GenerationTruncated(attribute="reasoning_truncated"),
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=np.mean,
+        higher_is_better=False,
+    )
+    generation_loop = SampleLevelMetric(
+        metric_name="loop_rate",
+        sample_level_fn=GenerationLoop(part="answer"),
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=np.mean,
+        higher_is_better=False,
+    )
+    thinking_loop = SampleLevelMetric(
+        metric_name="thinking_loop_rate",
+        sample_level_fn=GenerationLoop(part="reasoning"),
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=np.mean,
+        higher_is_better=False,
+    )
     g_pass_at_k = SampleLevelMetricGrouping(
         metric_name="g-pass@k",
         sample_level_fn=GPassAtK(strip_strings=True),
@@ -444,6 +484,13 @@ class Metrics(Enum):
         category=SamplingMethod.LOGPROBS,
         corpus_level_fn=MatthewsCorrCoef(),
         higher_is_better=True,
+    )
+    metricx = CorpusLevelMetric(
+        metric_name="metricx",
+        sample_level_fn=MTSourcePreparator(),  # cheap: emit (source, gold, pred) per sample
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=CorpusLevelMetricX(),  # batched, GPU: score all samples in chunks
+        higher_is_better=False,
     )
     mrr = SampleLevelMetric(
         metric_name="mrr",
@@ -546,6 +593,20 @@ class Metrics(Enum):
     rougeLsum = SampleLevelMetric(
         metric_name="rougeLsum",
         sample_level_fn=ROUGE("rougeLsum"),
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=np.mean,
+        higher_is_better=True,
+    )
+    ruler_match_any = SampleLevelMetric(
+        metric_name="ruler_match",
+        sample_level_fn=RULER("any"),
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=np.mean,
+        higher_is_better=True,
+    )
+    ruler_match_all = SampleLevelMetric(
+        metric_name="ruler_match",
+        sample_level_fn=RULER("all"),
         category=SamplingMethod.GENERATIVE,
         corpus_level_fn=np.mean,
         higher_is_better=True,

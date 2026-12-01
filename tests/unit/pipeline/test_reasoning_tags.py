@@ -407,7 +407,7 @@ class TestPipelineReasoningTags(unittest.TestCase):
         pipeline_params = PipelineParameters(launcher_type=ParallelismManager.NONE)
 
         # Check that default reasoning tags are set
-        self.assertEqual(pipeline_params.reasoning_tags, [("<think>", "</think>")])
+        self.assertEqual(pipeline_params.reasoning_tags, [("<think>", "</think>"), ("[THINK]", "[/THINK]")])
         self.assertTrue(pipeline_params.remove_reasoning_tags)
 
 

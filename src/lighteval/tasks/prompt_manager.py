@@ -28,7 +28,7 @@ from enum import Enum
 from itertools import cycle
 from typing import TYPE_CHECKING
 
-from lighteval.tasks.requests import Doc
+from lighteval.tasks.requests import Doc, SamplingMethod
 from lighteval.utils.utils import as_list
 
 
@@ -40,10 +40,48 @@ if TYPE_CHECKING:
 
 
 class PromptManager:
-    def __init__(self, use_chat_template: bool = False, tokenizer=None, system_prompt: str | None = None):
+    def __init__(
+        self,
+        use_chat_template: bool = False,
+        tokenizer=None,
+        system_prompt: str | None = None,
+        enable_thinking: bool | None = None,
+        chat_template_kwargs: dict | None = None,
+    ):
         self.use_chat_template = use_chat_template
         self.tokenizer = tokenizer
         self.system_prompt = system_prompt  # System prompt to be used in chat templates
+        self.enable_thinking = enable_thinking
+        self.chat_template_kwargs = chat_template_kwargs  # extra kwargs forwarded to apply_chat_template
+
+    def _chat_template_kwargs(self, doc: Doc | None = None) -> dict:
+        """Extra kwargs forwarded to ``apply_chat_template`` for ``doc``.
+
+        Thinking is forced off for non-generative tasks (loglikelihood, perplexity). There the model
+        does not generate: the candidate continuations are *scored*. An open ``<think>`` in the
+        generation prompt would make each scored continuation (e.g. an MCQ choice) the start of the
+        reasoning rather than the answer, so the choice must instead be scored as the answer.
+        Channel models (e.g. Olala) ignore ``enable_thinking`` and are switched off with
+        ``reasoning_effort="disabled"`` instead. These forced values override user kwargs.
+        """
+        kwargs = {}
+        if self.enable_thinking is not None:
+            kwargs["enable_thinking"] = self.enable_thinking
+        if self.chat_template_kwargs:
+            kwargs.update(self.chat_template_kwargs)
+        if doc is not None and doc.sampling_methods and SamplingMethod.GENERATIVE not in doc.sampling_methods:
+            kwargs["enable_thinking"] = False
+            if self._is_channel_model():
+                kwargs["reasoning_effort"] = "disabled"
+        return kwargs
+
+    def _is_channel_model(self) -> bool:
+        """Whether the tokenizer uses harmony-style reasoning channels (cached)."""
+        if not hasattr(self, "_channel_model"):
+            from lighteval.models.thinking import channel_reasoning_ids
+
+            self._channel_model = self.tokenizer is not None and channel_reasoning_ids(self.tokenizer) is not None
+        return self._channel_model
 
     def prepare_prompt(self, doc: Doc) -> str:
         """Prepare a prompt from a document, either using chat template or plain text format.
@@ -83,6 +121,7 @@ class PromptManager:
             message,
             tokenize=False,
             add_generation_prompt=True,
+            **self._chat_template_kwargs(doc),
         )
 
     def prepare_prompt_api(self, doc: Doc) -> list[dict[str, str]]:
@@ -107,10 +146,22 @@ class PromptManager:
         if self.system_prompt is not None:
             messages.append({"role": "system", "content": self.system_prompt})
 
+        # Opt-in: emit doc.instruction as a system role rather than prepending it
+        # to the user query. Tasks that need a per-row system message (e.g. RAG
+        # benchmarks where the retrieved context is row-specific) set
+        # `Doc.specific["instruction_as_system"] = True` in their prompt function.
+        instruction_as_system = bool((doc.specific or {}).get("instruction_as_system"))
+        if instruction_as_system and doc.instruction is not None:
+            if messages and messages[0]["role"] == "system":
+                messages[0]["content"] = messages[0]["content"] + "\n\n" + doc.instruction
+            else:
+                messages.insert(0, {"role": "system", "content": doc.instruction})
+            instruction_used = True
+
         # Add few-shot examples
         for ix, fewshot_sample in enumerate(doc.fewshot_samples):
             query = self._extract_query(fewshot_sample.query, fewshot_sample.instruction)
-            if ix == 0 and doc.instruction is not None:
+            if ix == 0 and doc.instruction is not None and not instruction_used:
                 instruction_used = True
                 query = doc.instruction + query
 
@@ -133,6 +184,7 @@ class PromptManager:
                 messages,
                 tokenize=False,
                 add_generation_prompt=True,
+                **self._chat_template_kwargs(doc),
             )
 
         else:  # for apis
