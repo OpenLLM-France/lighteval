@@ -24,6 +24,7 @@ import asyncio
 import gc
 import itertools
 import logging
+import math
 import os
 import time
 from typing import Coroutine, Optional
@@ -836,6 +837,35 @@ class VLLMModel(LightevalModel):
     def loglikelihood(self, docs: list[Doc]) -> list[ModelResponse]:
         return self._loglikelihood_tokens(docs)
 
+    @staticmethod
+    def _has_nan_logprob(input_ids: list[int], output) -> bool:
+        """Whether any prompt logprob of ``input_ids`` came back as NaN."""
+        for token, logprobs in zip(input_ids, output.prompt_logprobs or []):
+            if logprobs is not None and token in logprobs and math.isnan(logprobs[token].logprob):
+                return True
+        return False
+
+    def _rescore_nan_logprobs(self, inputs: list[list[int]], outputs: list) -> list:
+        """Re-score the requests whose prompt logprobs contain NaN, first together, then one by one.
+
+        Some vLLM kernels (seen with hybrid Mamba/MoE models such as Olala) occasionally return NaN
+        for a few requests of a large batch, depending on the batch composition. The same requests
+        score fine in a smaller batch, so only those are re-run.
+        """
+        bad = [i for i, (inp, out) in enumerate(zip(inputs, outputs)) if self._has_nan_logprob(inp, out)]
+        if not bad:
+            return outputs
+        logger.warning(f"{len(bad)}/{len(inputs)} loglikelihood requests returned NaN logprobs; re-scoring them.")
+        for i, out in zip(bad, self._generate([inputs[i] for i in bad], generate=False)):
+            outputs[i] = out
+        for i in bad:
+            if self._has_nan_logprob(inputs[i], outputs[i]):
+                outputs[i] = self._generate([inputs[i]], generate=False)[0]
+        still_bad = sum(self._has_nan_logprob(inputs[i], outputs[i]) for i in bad)
+        if still_bad:
+            raise RuntimeError(f"{still_bad} loglikelihood requests still return NaN logprobs after re-scoring.")
+        return outputs
+
     def _loglikelihood_tokens(
         self,
         docs: list[Doc],
@@ -862,7 +892,7 @@ class VLLMModel(LightevalModel):
             # Left truncate the inputs to the maximum length
             if self.max_length:  # can be None if the model is initialized with ray
                 inputs = [input[-self.max_length :] for input in inputs]
-            outputs = self._generate(inputs, generate=False)
+            outputs = self._rescore_nan_logprobs(inputs, list(self._generate(inputs, generate=False)))
 
             flat_index = 0
             for i, doc in enumerate(split):

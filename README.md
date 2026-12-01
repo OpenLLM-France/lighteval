@@ -230,6 +230,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - Honour `HF_HOME`; offline-safe dataset/tokenizer loading; env vars for eager mode and VLM/Mistral loading
 - Option to set up a run **without actually running the evaluation** (dry run, e.g. to validate task/model loading)
 - **Robust result saving**: write the results JSON *before* building the details, so results survive even when details serialization fails (e.g. the Arrow 2 GB overflow on `live_code_bench`); such a failure is still surfaced as a non-zero exit
+- vLLM log-likelihood: re-score the few requests that come back with NaN logprobs (batch-dependent kernel issue seen with hybrid Mamba/MoE models such as Olala), instead of aborting the whole run
 
 ### Bug fixes
 - **Multiple-choice (MCQ) scoring on the Accelerate/Transformers backend**: fixed an incorrect 2-D slicing of the gathered continuation logits (and stray `-1` padding left in the continuations) that corrupted the log-likelihood comparison across choices.
