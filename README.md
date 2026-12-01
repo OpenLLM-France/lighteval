@@ -202,7 +202,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - **WebApp1K** (`webapp1k`) — test-driven React web-app generation: the model writes a component that must pass the task's Jest success *and* failure tests, scored by pass@1 via a real Jest runner. Needs a one-time Node/Jest setup (`src/lighteval/tasks/tasks/webapp1k/jsenv/`); see that folder's README.
 
 ### Reasoning ("thinking") model support
-- Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget
+- Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget. Two-phase is used only when the model actually reasons in the given configuration: a `thinking_budget` is ignored (with a warning) when reasoning is disabled, e.g. `enable_thinking=False` or `chat_template_kwargs={reasoning_effort:"disabled"}`
 - `enable_thinking` option
 - Pass-through for arbitrary chat-template kwargs via `chat_template_kwargs` (e.g. `chat_template_kwargs={reasoning_effort:high}` for models like Bielik-11B-v3.1 that gate reasoning on `reasoning_effort` rather than `enable_thinking`)
 - Automatic detection of thinking models and their reasoning tags — `<think>…</think>` and Mistral `[THINK]…[/THINK]`

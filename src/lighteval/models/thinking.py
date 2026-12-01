@@ -337,8 +337,7 @@ def detect_thinking_model(  # noqa: C901
     *same* generation prompt regardless of ``enable_thinking`` (e.g. OpenLLM-France/Luciole-1B-
     Instruct-1.1) match no signal and are correctly treated as non-thinking. The fundamental limit:
     a checkpoint that self-emits ``<think>`` as a *plain string* (no special token) while sharing
-    such a template is indistinguishable from a non-thinking sibling — set ``thinking_budget`` to
-    force it on there.
+    such a template is indistinguishable from a non-thinking sibling, and runs single-phase.
     """
     if not use_chat_template:
         return False
@@ -356,6 +355,9 @@ def detect_thinking_model(  # noqa: C901
         return False
 
     tags = resolve_reasoning_tags(tokenizer)
+    # chat_template_kwargs take precedence over the enable_thinking model arg (as in the prompt manager).
+    if chat_template_kwargs and chat_template_kwargs.get("enable_thinking") is not None:
+        enable_thinking = bool(chat_template_kwargs["enable_thinking"])
 
     def _render(et: Optional[bool]) -> str:
         # Render exactly as the eval will: forward the same chat_template_kwargs (e.g.
@@ -418,16 +420,18 @@ def resolve_is_thinking_model(
 ) -> bool:
     """Whether to use two-phase thinking generation for this model.
 
-    An explicitly-set ``thinking_budget`` forces it on: the user is asserting a reasoning model,
-    and this is the reliable switch. Auto-detection (`detect_thinking_model`) is only the fallback
-    when no budget is given, because it recognizes only models that *prime* an open ``<think>`` in
-    the generation prompt (e.g. DeepSeek-R1) and misses reasoning models that emit ``<think>``
-    themselves (e.g. some Qwen3/Luciole thinking checkpoints) — which would otherwise silently run
-    single-phase and cap the whole generation at the answer budget.
+    Decided only by whether the model reasons in this configuration (`detect_thinking_model`, which
+    takes ``enable_thinking`` and ``chat_template_kwargs`` into account). A ``thinking_budget`` does
+    not turn two-phase on: it only sets the reasoning budget when the model does reason, and is
+    ignored (with a warning) otherwise, e.g. when reasoning is disabled through the chat template.
     """
-    if thinking_budget_is_set:
-        return True
-    return detect_thinking_model(tokenizer, use_chat_template, enable_thinking, chat_template_kwargs)
+    is_thinking = detect_thinking_model(tokenizer, use_chat_template, enable_thinking, chat_template_kwargs)
+    if thinking_budget_is_set and not is_thinking:
+        logger.warning(
+            "thinking_budget is set but the model does not reason in this configuration: "
+            "it is ignored and generation runs in a single phase (capped by the answer budget)."
+        )
+    return is_thinking
 
 
 def two_phase_generate(
