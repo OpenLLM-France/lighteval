@@ -183,7 +183,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - **Exo7** — French math multi-label evaluation
 - **MMLU-Pro** generative variant (for instruct/thinking models), with CoT few-shot
 - **GPQA-fr** turned into a generative benchmark
-- **luciole_rag** — citation-aware grounded QA / RAG benchmark
+- **luciole_rag** — citation-aware grounded QA / RAG benchmark (`luciole_rag_v2`: protocol version 2, synthetic unanswerables built offline in `Luciole_RAG_bench`; `luciole_rag`: version 1, frozen)
 - **FLORES-200 instruction variant** (`flores200_instruct`) — chat/instruction-style translation with answer extraction
 - Additional settings for Arabic benchmarks
 
