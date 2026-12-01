@@ -188,7 +188,8 @@ class JudgeLM:
                         # LIGHTEVAL_JUDGE_ENFORCE_EAGER=1 disables CUDA graphs for the judge engine.
                         # Needed on some GPUs (e.g. NVIDIA GB10 / vLLM 0.27), where the judge's cudagraph
                         # replay hangs on the last batch. Off by default (unchanged elsewhere).
-                        enforce_eager=os.environ.get("LIGHTEVAL_JUDGE_ENFORCE_EAGER", "").lower() in ("1", "true", "yes"),
+                        enforce_eager=os.environ.get("LIGHTEVAL_JUDGE_ENFORCE_EAGER", "").lower()
+                        in ("1", "true", "yes"),
                         dtype="float16",
                     )
                 return self.__call_vllm

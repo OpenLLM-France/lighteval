@@ -342,13 +342,27 @@ mgsm_rev2_tasks = [
     _mgsm_rev2_task("fr", mgsm_fr_prompt, mgsm_fr.stop_sequence[-1], MGSM_REV2_WITH_TRAIN, "train"),
     _mgsm_rev2_task("de", mgsm_de_prompt, mgsm_de.stop_sequence[-1], MGSM_REV2_WITH_TRAIN, "train"),
     # Not yet in the combined dataset: original lightonai/mgsm-rev2 (test only, zero-shot).
-    _mgsm_rev2_task("ru", mgsm_ru_prompt, mgsm_ru.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION),
-    _mgsm_rev2_task("zh", mgsm_zh_prompt, mgsm_zh.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION),
-    _mgsm_rev2_task("ja", mgsm_ja_prompt, mgsm_ja.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION),
-    _mgsm_rev2_task("th", mgsm_th_prompt, mgsm_th.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION),
-    _mgsm_rev2_task("sw", mgsm_sw_prompt, mgsm_sw.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION),
-    _mgsm_rev2_task("bn", mgsm_bn_prompt, mgsm_bn.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION),
-    _mgsm_rev2_task("te", mgsm_te_prompt, mgsm_te.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION),
+    _mgsm_rev2_task(
+        "ru", mgsm_ru_prompt, mgsm_ru.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION
+    ),
+    _mgsm_rev2_task(
+        "zh", mgsm_zh_prompt, mgsm_zh.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION
+    ),
+    _mgsm_rev2_task(
+        "ja", mgsm_ja_prompt, mgsm_ja.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION
+    ),
+    _mgsm_rev2_task(
+        "th", mgsm_th_prompt, mgsm_th.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION
+    ),
+    _mgsm_rev2_task(
+        "sw", mgsm_sw_prompt, mgsm_sw.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION
+    ),
+    _mgsm_rev2_task(
+        "bn", mgsm_bn_prompt, mgsm_bn.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION
+    ),
+    _mgsm_rev2_task(
+        "te", mgsm_te_prompt, mgsm_te.stop_sequence[-1], "lightonai/mgsm-rev2", None, MGSM_REV2_HF_REVISION
+    ),
 ]
 
 TASKS_TABLE += mgsm_rev2_tasks
