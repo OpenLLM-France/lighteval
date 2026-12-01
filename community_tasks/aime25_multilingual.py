@@ -124,7 +124,7 @@ def _make_prompt_fn(instruction):
     return prompt_fn
 
 
-def _make_task(code, hf_subset, instruction):
+def _make_task(code, hf_subset, instruction, n=1, version=1):
     return LightevalTaskConfig(
         name=f"aime25-{code}",
         suite=["community"],
@@ -136,9 +136,16 @@ def _make_task(code, hf_subset, instruction):
         few_shots_split=None,
         few_shots_select=None,
         generation_size=16000,
-        metrics=[Metrics.pass_at_k_math(sample_params={"k": 1, "n": 1})],
-        version=1,
+        metrics=[Metrics.pass_at_k_math(sample_params={"k": 1, "n": n})],
+        version=version,
     )
 
 
 TASKS_TABLE = [_make_task(code, hf_subset, instruction) for code, (hf_subset, instruction) in LANGUAGES.items()]
+
+# French AIME scored as pass@1 averaged over n=5 samples (aime25-5-fr). Sampling
+# (temperature > 0) is required for n > 1 but is left at the model default here: set it at
+# run time via the model's generation_parameters (like aime25-5). Separate task, so the
+# existing aime25-fr (greedy pass@1) is unchanged.
+_fr_subset, _fr_instruction = LANGUAGES["fr"]
+TASKS_TABLE.append(_make_task("5-fr", _fr_subset, _fr_instruction, n=5, version=0))
