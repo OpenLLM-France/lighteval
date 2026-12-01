@@ -59,7 +59,7 @@ classifiers = [
 keywords = ["evaluation", "nlp", "llm"]
 dependencies = [
     # Base dependencies
-    "transformers>=4.54.0",
+    "transformers>=4.54.0",  # no ceiling: the installed vLLM constrains transformers (a ceiling here forced vLLM downgrades)
     "inspect-ai>=0.3.140",
     "openai",
     "accelerate",
@@ -104,7 +104,7 @@ nanotron = [
   "tensorboardX"
 ]
 tensorboardX = ["tensorboardX"]
-vllm = ["vllm>=0.11.0", "ray", "more_itertools"]
+vllm = ["vllm>=0.11.0", "ray", "more_itertools"]  # backend kept compatible from 0.11 through 0.33 (see lighteval/models/vllm/vllm_model.py)
 sglang = ["sglang"]
 quality = ["ruff>=v0.11.0","pre-commit"]
 tests = ["pytest>=7.4.0","deepdiff","pip>=25.2"]
