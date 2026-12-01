@@ -201,6 +201,11 @@ class VLLMModelConfig(ModelConfig):
             Quantization method.
         load_format (str | None):
             The format of the model weights to load. choices: auto, pt, safetensors, npcache, dummy, tensorizer, sharded_state, gguf, bitsandbytes, mistral, runai_streamer.
+        engine_kwargs (dict | None):
+            Extra keyword arguments passed as-is to the vLLM engine (``EngineArgs``), overriding the
+            ones lighteval sets, e.g. ``engine_kwargs={mamba_ssm_cache_dtype:float32}`` for hybrid
+            models that need a float32 Mamba state (OVHaiLLM Olala: a bf16 state makes long generations
+            degrade into repetition loops). Arguments unknown to the installed vLLM are dropped.
         swap_space (PositiveInt):
             CPU swap space size in GiB per GPU. Defaults to 4.
         seed (NonNegativeInt):
@@ -273,6 +278,7 @@ class VLLMModelConfig(ModelConfig):
     )
     quantization: str | None = None
     load_format: str | None = None
+    engine_kwargs: dict | None = None  # extra vLLM EngineArgs, e.g. {"mamba_ssm_cache_dtype": "float32"}
     swap_space: PositiveInt = 4  # CPU swap space size (GiB) per GPU.
     seed: NonNegativeInt = 1234
     trust_remote_code: bool = False
@@ -512,6 +518,8 @@ class VLLMModel(LightevalModel):
             self.model_args["quantization"] = config.quantization
         if config.load_format is not None:
             self.model_args["load_format"] = config.load_format
+        if config.engine_kwargs:
+            self.model_args.update(config.engine_kwargs)
 
         if config.prefill_context_parallel_size > 1 or config.decode_context_parallel_size > 1:
             from importlib.metadata import version as get_package_version
@@ -1011,6 +1019,8 @@ class AsyncVLLMModel(VLLMModel):
             import json as _json
 
             self.model_args.setdefault("hf_overrides", {}).update(_json.loads(_hfo))
+        if config.engine_kwargs:
+            self.model_args.update(config.engine_kwargs)
 
         if config.data_parallel_size > 1:
             self._batch_size = "auto"

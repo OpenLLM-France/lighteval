@@ -229,6 +229,8 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - Honour `HF_HOME`; offline-safe dataset/tokenizer loading; env vars for eager mode and VLM/Mistral loading
 - Option to set up a run **without actually running the evaluation** (dry run, e.g. to validate task/model loading)
 - **Robust result saving**: write the results JSON *before* building the details, so results survive even when details serialization fails (e.g. the Arrow 2 GB overflow on `live_code_bench`); such a failure is still surfaced as a non-zero exit
+- vLLM `engine_kwargs={...}` model arg to pass any extra vLLM engine argument, e.g. `engine_kwargs={mamba_ssm_cache_dtype:float32}` for hybrid Mamba models that need a float32 recurrent state, such as OVHaiLLM Olala (bf16 makes long generations degrade into repetition loops)
+- Model-arg dicts (`generation_parameters`, `chat_template_kwargs`, `engine_kwargs`) given several times are merged instead of the last one silently replacing the others
 - vLLM log-likelihood: re-score the few requests that come back with NaN logprobs (batch-dependent kernel issue seen with hybrid Mamba/MoE models such as Olala), instead of aborting the whole run
 
 ### Bug fixes
