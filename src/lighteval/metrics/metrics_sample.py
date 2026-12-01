@@ -1083,7 +1083,7 @@ class JudgeLLM(SampleLevelComputation):
                     logger.debug("HF_HUB_OFFLINE set — skipping the Hub availability check for the judge model")
                 else:
                     api = HfApi()
-                    models = api.list_models(model_name=judge_model_name)
+                    models = api.list_models(search=judge_model_name)
                     if not models:
                         raise ValueError(f"{judge_model_name} not found on Hugging Face Hub")
 
