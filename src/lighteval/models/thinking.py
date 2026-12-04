@@ -38,9 +38,10 @@ returns normalized samples; the orchestration and recombination live here.
 """
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+from lighteval.models.loop_stop import LOOP_TAIL_CHARS, LoopMonitor, LoopStopConfig
 from lighteval.models.model_output import ModelResponse
 
 
@@ -279,11 +280,20 @@ class ThinkingGenSample:
     its turn), as opposed to stopping at the reasoning end tag or the thinking budget. A backend that
     cannot tell leaves it False. When True, the sample is already a complete response (reasoning and
     answer) and the orchestrator returns it as-is, with no end tag appended and no answer phase.
+
+    ``hit_max_tokens`` is True when generation stopped because it reached the requested number of
+    new tokens (False: it stopped on a stop string/token or EOS). Backends that cannot tell leave it
+    None, and the orchestrator then compares the number of generated tokens to the request.
+
+    ``loop_stopped`` is True when the reasoning was stopped early because it was looping (see
+    lighteval.models.loop_stop); the orchestrator closes it like a reasoning that hit its budget.
     """
 
     text: str
     token_ids: list[int]
     ended_at_eos: bool = False
+    hit_max_tokens: Optional[bool] = None
+    loop_stopped: bool = False
 
 
 # A backend generation primitive: given a batch of pre-tokenized prompts, a max number of new
@@ -292,6 +302,123 @@ class ThinkingGenSample:
 # ``[/THINK]``), and the number of samples per prompt, return one list of samples per prompt (outer
 # list aligned with ``inputs``; inner list has ``num_samples`` entries).
 GenerateFn = Callable[[list[list[int]], Optional[int], list[str], list[int], int], list[list[ThinkingGenSample]]]
+
+# A backend primitive that generates the reasoning phase while stopping looping generations as they
+# go (same arguments as `GenerateFn`, plus the `LoopStopConfig`). Backends that cannot do it natively
+# leave it out, and `two_phase_generate` falls back to `chunked_loop_stop_generate`.
+LoopStopGenerateFn = Callable[
+    [list[list[int]], int, list[str], list[int], int, LoopStopConfig], list[list[ThinkingGenSample]]
+]
+
+
+def _hit_max_tokens(sample: ThinkingGenSample, requested: int) -> bool:
+    if sample.hit_max_tokens is not None:
+        return sample.hit_max_tokens
+    return len(sample.token_ids) >= requested
+
+
+@dataclass
+class _ChunkedSample:
+    """A reasoning being generated chunk by chunk (see `chunked_loop_stop_generate`)."""
+
+    monitor: LoopMonitor
+    text: str = ""
+    token_ids: list[int] = field(default_factory=list)
+    ended_at_eos: bool = False
+    hit_max_tokens: bool = False
+    loop_stopped: bool = False
+    done: bool = False
+
+    def add(self, sample: ThinkingGenSample, requested: int) -> None:
+        self.text += sample.text
+        self.token_ids = self.token_ids + list(sample.token_ids)
+        self.ended_at_eos = sample.ended_at_eos
+        self.hit_max_tokens = _hit_max_tokens(sample, requested)
+
+    def needs_more(self, budget: int, decode_fn: Callable[[list[int]], str]) -> bool:
+        """After a chunk: decide whether this reasoning continues (and settle it if not)."""
+        if self.done:
+            return False
+        if self.ended_at_eos or not self.hit_max_tokens:
+            self.done = True  # the reasoning closed (or the turn ended) in this chunk: never cut it
+            return False
+        # At least one character per token, so this many tokens give enough text for the checks.
+        window = LOOP_TAIL_CHARS
+        stop_at = self.monitor.update(len(self.token_ids), lambda k: decode_fn(self.token_ids[max(0, k - window) : k]))
+        if stop_at is not None:
+            self.loop_stopped = True
+            self.done = True
+            return False
+        if len(self.token_ids) >= budget:
+            self.done = True
+            return False
+        return True
+
+    def to_sample(self) -> ThinkingGenSample:
+        return ThinkingGenSample(
+            text=self.text,
+            token_ids=list(self.token_ids),
+            ended_at_eos=self.ended_at_eos,
+            hit_max_tokens=self.hit_max_tokens,
+            loop_stopped=self.loop_stopped,
+        )
+
+
+def chunked_loop_stop_generate(
+    inputs: list[list[int]],
+    budget: int,
+    stop_strings: list[str],
+    stop_token_ids: list[int],
+    num_samples: int,
+    loop_stop: LoopStopConfig,
+    generate_fn: GenerateFn,
+    decode_fn: Callable[[list[int]], str],
+) -> list[list[ThinkingGenSample]]:
+    """Reasoning phase with loop stopping, for backends without native support.
+
+    Generates the reasoning in chunks of ``loop_stop.chunk_size`` tokens. After each chunk, the loop
+    checks due inside it (one every ``loop_stop.interval`` tokens) are run on the decoded tail of the
+    reasoning. A reasoning that closed (end tag or EOS) during the chunk is never cut; one confirmed as
+    looping is stopped; the others are resubmitted as prompt + reasoning so far. The first chunk draws
+    ``num_samples`` samples per prompt; each sample then continues on its own.
+
+    Restarting a generation from its own tokens does not reproduce exactly the tokens an
+    uninterrupted generation would have produced (tiny numerical differences between processing a
+    prompt and decoding token by token), so long reasoning traces differ slightly from a run without
+    loop stopping, even when they do not loop.
+    """
+    first_request = min(loop_stop.chunk_size, budget)
+    first = generate_fn(inputs, first_request, stop_strings, stop_token_ids, num_samples)
+    states: list[list[_ChunkedSample]] = []
+    for samples in first:
+        row = [_ChunkedSample(monitor=LoopMonitor(loop_stop)) for _ in samples]
+        for state, sample in zip(row, samples):
+            state.add(sample, first_request)
+        states.append(row)
+
+    while True:
+        # Samples may have generated different numbers of tokens (e.g. a backend that re-encodes its
+        # text): group the ones that continue by the size of their next chunk, one call per group.
+        groups: dict[int, list[tuple[int, int]]] = {}
+        for i, row in enumerate(states):
+            for j, state in enumerate(row):
+                if state.needs_more(budget, decode_fn):
+                    request = min(loop_stop.chunk_size, budget - len(state.token_ids))
+                    groups.setdefault(request, []).append((i, j))
+        if not groups:
+            break
+        for request, members in groups.items():
+            outputs = generate_fn(
+                [list(inputs[i]) + states[i][j].token_ids for i, j in members],
+                request,
+                stop_strings,
+                stop_token_ids,
+                1,
+            )
+            for (i, j), samples in zip(members, outputs):
+                states[i][j].add(samples[0], request)
+
+    return [[state.to_sample() for state in row] for row in states]
 
 
 def prompt_primes_thinking(rendered_prompt: str, tags: tuple[str, str] = (THINK_START_TAG, THINK_END_TAG)) -> bool:
@@ -434,6 +561,29 @@ def resolve_is_thinking_model(
     return is_thinking
 
 
+def _generate_reasoning(
+    inputs: list[list[int]],
+    budget: int,
+    stop_strings: list[str],
+    stop_token_ids: list[int],
+    num_samples: int,
+    generate_fn: GenerateFn,
+    loop_stop: Optional[LoopStopConfig],
+    loop_stop_generate_fn: Optional[LoopStopGenerateFn],
+    decode_fn: Optional[Callable[[list[int]], str]],
+) -> list[list[ThinkingGenSample]]:
+    """Phase 1 of `two_phase_generate`: the reasoning, with loop stopping when configured."""
+    if loop_stop is None:
+        return generate_fn(inputs, budget, stop_strings, stop_token_ids, num_samples)
+    if loop_stop_generate_fn is not None:
+        return loop_stop_generate_fn(inputs, budget, stop_strings, stop_token_ids, num_samples, loop_stop)
+    if decode_fn is None:
+        raise ValueError("Loop stopping without native backend support needs a decode_fn.")
+    return chunked_loop_stop_generate(
+        inputs, budget, stop_strings, stop_token_ids, num_samples, loop_stop, generate_fn, decode_fn
+    )
+
+
 def two_phase_generate(
     *,
     inputs: list[list[int]],
@@ -448,6 +598,9 @@ def two_phase_generate(
     stop_thinking_strings: Optional[list[str]] = None,
     trailing_strip_ids: Optional[list[int]] = None,
     trailing_strip_text: Optional[str] = None,
+    loop_stop: Optional[LoopStopConfig] = None,
+    loop_stop_generate_fn: Optional[LoopStopGenerateFn] = None,
+    decode_fn: Optional[Callable[[list[int]], str]] = None,
 ) -> list[ModelResponse]:
     """Two-phase generation for thinking models, shared by every generative backend.
 
@@ -465,6 +618,11 @@ def two_phase_generate(
     this tokenizer. ``stop_thinking_token_ids`` lets phase 1 stop on the end tag's token id instead
     of its string, needed when the tag is a special token that decoding strips from the text
     (Mistral); empty for string tags (``</think>``). See `reasoning_stop_config`.
+
+    With ``loop_stop`` set, a reasoning that loops is stopped early (see lighteval.models.loop_stop)
+    and then closed and answered like a reasoning that hit its budget: it counts in
+    ``reasoning_truncated`` and in ``reasoning_loop_stopped``. Phase 1 then uses the backend's native
+    ``loop_stop_generate_fn`` if given, else `chunked_loop_stop_generate` (which needs ``decode_fn``).
     """
     stop_thinking_token_ids = list(stop_thinking_token_ids or [])
     # Defaults reproduce the tag-pair behavior: stop on the end tag string, strip a trailing end tag.
@@ -475,8 +633,16 @@ def two_phase_generate(
     trailing_strip_text = end_tag if trailing_strip_text is None else trailing_strip_text
     # Phase 1: reasoning, stopped at the reasoning boundary (by string and/or by token id), at the
     # budget, or when the model ends its turn with EOS.
-    thinking_samples = generate_fn(
-        inputs, thinking_budget, stop_thinking_strings, stop_thinking_token_ids, num_samples
+    thinking_samples = _generate_reasoning(
+        inputs,
+        thinking_budget,
+        stop_thinking_strings,
+        stop_thinking_token_ids,
+        num_samples,
+        generate_fn,
+        loop_stop,
+        loop_stop_generate_fn,
+        decode_fn,
     )
 
     # Flatten the phase-1 samples, remembering which doc each belongs to.
@@ -496,6 +662,7 @@ def two_phase_generate(
     thinking_texts: list[str] = []
     thinking_tokens: list[list[int]] = []
     reasoning_truncated: list[bool] = []
+    reasoning_loop_stopped: list[bool] = []
     phase2_index: list[Optional[int]] = []  # position of this sample in answer_samples, or None
     phase2_inputs: list[list[int]] = []
     for sample, i in zip(flat_samples, flat_doc):
@@ -503,6 +670,7 @@ def two_phase_generate(
             thinking_texts.append(sample.text)
             thinking_tokens.append(list(sample.token_ids))
             reasoning_truncated.append(False)
+            reasoning_loop_stopped.append(False)
             phase2_index.append(None)
         else:
             # Close the reasoning and open the answer once (also force-closes a reasoning that hit the
@@ -520,8 +688,10 @@ def two_phase_generate(
             tokens = raw_tokens + close_tag_ids
             thinking_texts.append(text)
             thinking_tokens.append(tokens)
-            # Budget was measured against the raw phase-1 length (before the strip).
-            reasoning_truncated.append(len(sample.token_ids) >= thinking_budget)
+            # Budget was measured against the raw phase-1 length (before the strip). A reasoning
+            # stopped in a loop is cut too, and is also counted on its own.
+            reasoning_truncated.append(sample.loop_stopped or len(sample.token_ids) >= thinking_budget)
+            reasoning_loop_stopped.append(sample.loop_stopped)
             phase2_index.append(len(phase2_inputs))
             phase2_inputs.append(list(inputs[i]) + tokens)
 
@@ -536,6 +706,7 @@ def two_phase_generate(
         token_ids: list[list[int]] = []
         answer_truncated: list[bool] = []
         reason_truncated: list[bool] = []
+        loop_stopped: list[bool] = []
         for _ in range(n):
             j = phase2_index[flat]
             if j is None:
@@ -544,6 +715,7 @@ def two_phase_generate(
                 token_ids.append(thinking_tokens[flat])
                 answer_truncated.append(False)
                 reason_truncated.append(False)
+                loop_stopped.append(False)
             else:
                 answer = answer_samples[j][0]
                 texts.append(thinking_texts[flat] + answer.text)
@@ -551,6 +723,7 @@ def two_phase_generate(
                 # Keep the two budgets separate: the answer phase vs the reasoning phase.
                 answer_truncated.append(bool(answer_budget is not None and len(answer.token_ids) >= answer_budget))
                 reason_truncated.append(reasoning_truncated[flat])
+                loop_stopped.append(reasoning_loop_stopped[flat])
             flat += 1
         responses.append(
             ModelResponse(
@@ -560,6 +733,7 @@ def two_phase_generate(
                 input_tokens=list(inputs[i]),
                 output_truncated=answer_truncated,
                 reasoning_truncated=reason_truncated,
+                reasoning_loop_stopped=loop_stopped,
             )
         )
     return responses

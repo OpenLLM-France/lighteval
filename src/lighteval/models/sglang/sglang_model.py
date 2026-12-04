@@ -30,6 +30,7 @@ from tqdm import tqdm
 
 from lighteval.data import GenerativeTaskDataset, LoglikelihoodDataset
 from lighteval.models.abstract_model import LightevalModel, ModelConfig
+from lighteval.models.loop_stop import LoopStopConfig
 from lighteval.models.model_output import ModelResponse
 from lighteval.models.thinking import (
     DEFAULT_THINKING_BUDGET,
@@ -349,6 +350,8 @@ class SGLangModel(LightevalModel):
                         generate_fn=self._thinking_generate_fn,
                         close_tag_ids=self.tokenizer.encode(self.reasoning_tags[1], add_special_tokens=False),
                         end_tag=self.reasoning_tags[1],
+                        loop_stop=LoopStopConfig.from_generation_parameters(self.config.generation_parameters),
+                        decode_fn=self.tokenizer.decode,
                     )
                 )
                 continue
@@ -405,7 +408,9 @@ class SGLangModel(LightevalModel):
         for output in outputs:
             text = output["text"]
             token_ids = self.tokenizer.encode(text, add_special_tokens=False)
-            result.append([ThinkingGenSample(text=text, token_ids=token_ids)])
+            finish_reason = (output.get("meta_info") or {}).get("finish_reason")
+            hit_max_tokens = finish_reason.get("type") == "length" if isinstance(finish_reason, dict) else None
+            result.append([ThinkingGenSample(text=text, token_ids=token_ids, hit_max_tokens=hit_max_tokens)])
         return result
 
     @requires("sglang")

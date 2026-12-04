@@ -159,6 +159,7 @@ class LightevalTaskConfig:
             for extra in (
                 Metrics.generation_truncated.value,
                 Metrics.thinking_truncation.value,
+                Metrics.thinking_truncated_loop.value,
                 Metrics.generation_loop.value,
                 Metrics.thinking_loop.value,
             ):

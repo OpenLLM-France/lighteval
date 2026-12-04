@@ -46,6 +46,7 @@ from transformers.generation.utils import GenerateOutput
 
 from lighteval.data import GenerativeTaskDataset, LoglikelihoodDataset
 from lighteval.models.abstract_model import LightevalModel, ModelConfig
+from lighteval.models.loop_stop import LoopStopConfig
 from lighteval.models.model_output import (
     Batch,
     ModelResponse,
@@ -790,6 +791,8 @@ class TransformersModel(LightevalModel):
                             generate_fn=self._thinking_generate_fn,
                             close_tag_ids=self.tokenizer.encode(self.reasoning_tags[1], add_special_tokens=False),
                             end_tag=self.reasoning_tags[1],
+                            loop_stop=LoopStopConfig.from_generation_parameters(self.config.generation_parameters),
+                            decode_fn=self.tokenizer.decode,
                         )
                     )
                     continue
@@ -867,12 +870,24 @@ class TransformersModel(LightevalModel):
             returns_logits=False,
             num_samples=num_samples,
         )
+        # A generation hit the token budget only if it contains none of the stops (nor padding, which
+        # follows an EOS): batched generation keeps decoding a sequence after its stop string until the
+        # whole batch is done, so the stop then appears in the raw tokens. Needed by the chunked loop
+        # stopping, which must know whether a chunk ended the reasoning (see two_phase_generate).
+        stop_markers = [m for m in [*all_stops, self.tokenizer.pad_token] if m]
         result: list[list[ThinkingGenSample]] = []
         for response in responses:
-            samples = [
-                ThinkingGenSample(text=text, token_ids=self.tokenizer.encode(text, add_special_tokens=False))
-                for text in response.text
-            ]
+            samples = []
+            for text, raw_tokens in zip(response.text, response.output_tokens):
+                raw_ids = raw_tokens.tolist() if hasattr(raw_tokens, "tolist") else list(raw_tokens)
+                raw_text = self.tokenizer.decode(raw_ids, skip_special_tokens=False)
+                samples.append(
+                    ThinkingGenSample(
+                        text=text,
+                        token_ids=self.tokenizer.encode(text, add_special_tokens=False),
+                        hit_max_tokens=not any(marker in raw_text for marker in stop_markers),
+                    )
+                )
             result.append(samples)
         return result
 

@@ -334,6 +334,13 @@ class Metrics(Enum):
         corpus_level_fn=np.mean,
         higher_is_better=False,
     )
+    thinking_truncated_loop = SampleLevelMetric(
+        metric_name="thinking_truncated_loop_rate",
+        sample_level_fn=GenerationTruncated(attribute="reasoning_loop_stopped"),
+        category=SamplingMethod.GENERATIVE,
+        corpus_level_fn=np.mean,
+        higher_is_better=False,
+    )
     generation_loop = SampleLevelMetric(
         metric_name="loop_rate",
         sample_level_fn=GenerationLoop(part="answer"),
