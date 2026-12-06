@@ -594,17 +594,20 @@ def _close_reasoning_tokens(
     """Phase-1 token ids followed by the reasoning end tag exactly once.
 
     A backend stopping on the end tag (vLLM) keeps the tag's tokens in ``token_ids``. When they match
-    ``trailing_strip_ids`` they are replaced by ``close_tag_ids``. A tag made of several ordinary
-    tokens can however be tokenized differently by the model itself, merged with what follows (e.g.
-    Olmo-3 writes ``</`` ``think`` ``>\\n\\n``): an exact match then fails, and appending the tag would
-    double it, an out-of-distribution answer context on which such models often end their turn at
-    once. So when the decoded tail already contains ``end_tag`` (only given for string-stopped tags),
-    the model's own closing tokens are kept as generated and nothing is appended. Phase 1 stops at
-    the first occurrence of the tag, so a tag found in the tail can only be that stop.
+    ``trailing_strip_ids`` they are replaced by ``close_tag_ids``. The model can however write the tag
+    with another tokenization: merged with what follows (Olmo-3 writes ``</`` ``think`` ``>\\n\\n``),
+    or as plain text instead of its special token (Ministral sometimes writes ``[`` ``/`` ``TH``
+    ``INK`` ``]`` rather than the ``[/THINK]`` token). An exact match then fails, and appending the
+    tag would double it, an out-of-distribution answer context on which such models often end their
+    turn at once. So when the decoded tail already contains ``end_tag`` (only given for
+    string-stopped tags), the model's own closing tokens are kept as generated and nothing is
+    appended. The tail spans as many tokens as the tag has characters (a token decodes to at least
+    one character), and phase 1 stops at the first occurrence of the tag, so a tag found in the tail
+    can only be that stop.
     """
     if trailing_strip_ids and tokens[-len(trailing_strip_ids) :] == trailing_strip_ids:
         return tokens[: -len(trailing_strip_ids)] + close_tag_ids
-    tail = tokens[-(2 * len(close_tag_ids) + 2) :]
+    tail = tokens[-(max(len(close_tag_ids), len(end_tag or "")) + 2) :]
     if end_tag and decode_fn is not None and end_tag in decode_fn(tail):
         return tokens
     return tokens + close_tag_ids

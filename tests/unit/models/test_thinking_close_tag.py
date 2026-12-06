@@ -103,3 +103,49 @@ def test_stored_text_has_one_end_tag():
     )
     assert response.text == ["R</think>A"]
     assert decode(response.output_tokens[0]).count("</think>") == 1
+
+
+# Toy vocabulary where "[/THINK]" is one special token (id 9), which the model sometimes writes as
+# plain text instead (as Ministral does: "[" "/" "TH" "INK" "]\n").
+SPECIAL_VOCAB = {9: "[/THINK]", 10: "[", 11: "/", 12: "TH", 13: "INK", 14: "]\n", 5: "R", 6: "A"}
+
+
+def _special_answer_context(phase1_ids: list[int]) -> list[int]:
+    seen = []
+
+    def generate_fn(inputs, budget, stop_strings, stop_ids, n):
+        seen.append([list(x) for x in inputs])
+        if len(seen) == 1:
+            return [[ThinkingGenSample(text="R", token_ids=phase1_ids)] for _ in inputs]
+        return [[ThinkingGenSample(text="A", token_ids=[6])] for _ in inputs]
+
+    two_phase_generate(
+        inputs=[PROMPT],
+        context=["q"],
+        thinking_budget=100,
+        answer_budget=10,
+        num_samples=1,
+        generate_fn=generate_fn,
+        close_tag_ids=[9],
+        end_tag="[/THINK]",
+        stop_thinking_token_ids=[9],
+        decode_fn=lambda ids: "".join(SPECIAL_VOCAB.get(i, "?") for i in ids),
+    )
+    return seen[1][0]
+
+
+@pytest.mark.parametrize(
+    "phase1_ids, expected",
+    [
+        # The model closed with the special token: present once.
+        ([5, 9], [5, 9]),
+        # The model wrote the tag as plain text (more tokens than the special one): kept as is.
+        ([5, 10, 11, 12, 13, 14], [5, 10, 11, 12, 13, 14]),
+        # The reasoning hit its budget without closing: the special token is appended.
+        ([5, 5], [5, 5, 9]),
+    ],
+)
+def test_special_end_tag_present_once_in_answer_context(phase1_ids, expected):
+    context = _special_answer_context(phase1_ids)
+    assert context == PROMPT + expected
+    assert "".join(SPECIAL_VOCAB.get(i, "?") for i in context).count("[/THINK]") == 1
