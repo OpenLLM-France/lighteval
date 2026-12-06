@@ -27,6 +27,7 @@ import itertools
 import logging
 import math
 import os
+import re
 import time
 import uuid
 from typing import Coroutine, Optional
@@ -69,18 +70,57 @@ def _model_uses_mistral_tokenizer(model_name: str, revision: str = "main") -> bo
 
     The check is local-only (no network), so it is safe under ``HF_HUB_OFFLINE``.
     """
+    return _local_model_file(model_name, "tekken.json", revision) is not None
+
+
+def _local_model_file(model_name: str, filename: str, revision: str = "main") -> Optional[str]:
+    """Path of a model file in a local directory or in the local HF cache, without network access."""
     # Local directory: look for the file directly.
     if os.path.isdir(model_name):
-        return os.path.isfile(os.path.join(model_name, "tekken.json"))
+        path = os.path.join(model_name, filename)
+        return path if os.path.isfile(path) else None
     # Hub repo id: look in the local HF cache (resolves the revision ref offline).
     try:
         from huggingface_hub import try_to_load_from_cache
 
-        cached = try_to_load_from_cache(model_name, "tekken.json", revision=revision)
-        return isinstance(cached, str)
+        cached = try_to_load_from_cache(model_name, filename, revision=revision)
+        return cached if isinstance(cached, str) else None
     except Exception as e:  # pragma: no cover - detection must never be fatal
-        logger.debug("Could not determine tokenizer backend for %s: %s", model_name, e)
-        return False
+        logger.debug("Could not look for %s of %s: %s", filename, model_name, e)
+        return None
+
+
+def _mistral_default_system_prompt(model_name: str, revision: str = "main") -> Optional[str]:
+    """Default system prompt that the model's HF chat template adds when none is given, if any.
+
+    vLLM's ``tokenizer_mode="mistral"`` renders conversations with mistral_common, which does not
+    add the default system message defined in the model's ``chat_template.jinja`` (e.g. the
+    Ministral-3 Reasoning prompt that makes the model reason in ``[THINK]...[/THINK]``). Render that
+    template for a single user message, as the HF tokenizer would, and return its system part.
+    """
+    path = _local_model_file(model_name, "chat_template.jinja", revision)
+    if path is None:
+        return None
+    try:
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        def raise_exception(message):
+            raise ValueError(message)
+
+        env = ImmutableSandboxedEnvironment(
+            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+        )
+        env.globals["raise_exception"] = raise_exception
+        env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
+        with open(path) as f:
+            rendered = env.from_string(f.read()).render(
+                messages=[{"role": "user", "content": "x"}], add_generation_prompt=True, bos_token="", eos_token=""
+            )
+    except Exception as e:
+        logger.warning("Could not render the chat template of %s to find its default system prompt: %s", model_name, e)
+        return None
+    match = re.search(r"\[SYSTEM_PROMPT\](.*?)\[/SYSTEM_PROMPT\]", rendered, re.S)
+    return match.group(1) if match and match.group(1) else None
 
 
 if is_package_available("vllm"):
@@ -475,6 +515,20 @@ class VLLMModel(LightevalModel):
                     "Mistral tekken models carry a chat template via mistral_common; enabling "
                     "use_chat_template (set override_chat_template=False to force completion mode)."
                 )
+            # mistral_common ignores the default system prompt of the HF chat template: use it as the
+            # system prompt unless one is given. Set on the config, so it is logged with the results
+            # and changes the sample-cache key.
+            if self.use_chat_template and config.system_prompt is None:
+                default_system_prompt = _mistral_default_system_prompt(
+                    config.tokenizer or config.model_name, config.revision
+                )
+                if default_system_prompt is not None:
+                    config.system_prompt = default_system_prompt
+                    logger.info(
+                        "Using the default system prompt of the model's chat template (not applied by "
+                        "mistral_common): %r",
+                        default_system_prompt[:100] + ("..." if len(default_system_prompt) > 100 else ""),
+                    )
         self._tokenizer = self._create_auto_tokenizer(config)
 
         self._max_length = (
