@@ -584,6 +584,32 @@ def _generate_reasoning(
     )
 
 
+def _close_reasoning_tokens(
+    tokens: list[int],
+    close_tag_ids: list[int],
+    trailing_strip_ids: list[int],
+    end_tag: Optional[str],
+    decode_fn: Optional[Callable[[list[int]], str]],
+) -> list[int]:
+    """Phase-1 token ids followed by the reasoning end tag exactly once.
+
+    A backend stopping on the end tag (vLLM) keeps the tag's tokens in ``token_ids``. When they match
+    ``trailing_strip_ids`` they are replaced by ``close_tag_ids``. A tag made of several ordinary
+    tokens can however be tokenized differently by the model itself, merged with what follows (e.g.
+    Olmo-3 writes ``</`` ``think`` ``>\\n\\n``): an exact match then fails, and appending the tag would
+    double it, an out-of-distribution answer context on which such models often end their turn at
+    once. So when the decoded tail already contains ``end_tag`` (only given for string-stopped tags),
+    the model's own closing tokens are kept as generated and nothing is appended. Phase 1 stops at
+    the first occurrence of the tag, so a tag found in the tail can only be that stop.
+    """
+    if trailing_strip_ids and tokens[-len(trailing_strip_ids) :] == trailing_strip_ids:
+        return tokens[: -len(trailing_strip_ids)] + close_tag_ids
+    tail = tokens[-(2 * len(close_tag_ids) + 2) :]
+    if end_tag and decode_fn is not None and end_tag in decode_fn(tail):
+        return tokens
+    return tokens + close_tag_ids
+
+
 def two_phase_generate(
     *,
     inputs: list[list[int]],
@@ -676,16 +702,20 @@ def two_phase_generate(
             # Close the reasoning and open the answer once (also force-closes a reasoning that hit the
             # budget). Strip the trailing phase-1 stop first: vLLM keeps the stop token in token_ids
             # (not in text), and doubling it would corrupt the answer-phase context.
-            raw_tokens = list(sample.token_ids)
-            if trailing_strip_ids and raw_tokens[-len(trailing_strip_ids) :] == trailing_strip_ids:
-                raw_tokens = raw_tokens[: -len(trailing_strip_ids)]
+            raw_tokens = _close_reasoning_tokens(
+                list(sample.token_ids),
+                close_tag_ids,
+                trailing_strip_ids,
+                end_tag if end_tag in stop_thinking_strings else None,
+                decode_fn,
+            )
             raw_text = (
                 sample.text[: -len(trailing_strip_text)]
                 if (trailing_strip_text and sample.text.endswith(trailing_strip_text))
                 else sample.text
             )
             text = raw_text + end_tag
-            tokens = raw_tokens + close_tag_ids
+            tokens = raw_tokens
             thinking_texts.append(text)
             thinking_tokens.append(tokens)
             # Budget was measured against the raw phase-1 length (before the strip). A reasoning

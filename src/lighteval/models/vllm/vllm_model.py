@@ -847,6 +847,7 @@ class VLLMModel(LightevalModel):
                         trailing_strip_text=spec.trailing_strip_text,
                         loop_stop=LoopStopConfig.from_generation_parameters(self.config.generation_parameters),
                         loop_stop_generate_fn=self._loop_stop_generate_fn,
+                        decode_fn=self.tokenizer.decode,
                     )
                 )
                 continue
