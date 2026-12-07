@@ -255,3 +255,20 @@ def test_vllm_step_loop_with_fake_engine():
     assert not closes.loop_stopped and not closes.hit_max_tokens and len(closes.token_ids) == CLOSE_AT
     assert not closes.ended_at_eos  # stopped on the end tag, not EOS
     assert len(engine.aborted) == 1 and not engine.requests
+
+
+@pytest.mark.parametrize(
+    "finish_reason, stop_reason, expected",
+    [
+        ("stop", None, True),  # primary EOS
+        ("stop", 1, True),  # another eos_token_id of generation_config.json (e.g. Luciole </s>)
+        ("stop", 263, False),  # our own stop token id (reasoning end tag)
+        ("stop", "</think>", False),  # our own stop string
+        ("length", None, False),  # out of budget
+    ],
+)
+def test_ended_at_eos_counts_secondary_eos_ids(finish_reason, stop_reason, expected):
+    pytest.importorskip("vllm")
+    from lighteval.models.vllm.vllm_model import _ended_at_eos
+
+    assert _ended_at_eos(finish_reason, stop_reason, frozenset({263})) is expected
