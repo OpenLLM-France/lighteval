@@ -201,7 +201,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - **WebApp1K** (`extended|webapp1k`): test-driven React web-app generation: the model writes a component that must pass the task's Jest success *and* failure tests, scored by pass@1 via a real Jest runner. Needs a one-time Node/Jest setup (`src/lighteval/tasks/extended/webapp1k/jsenv/`); see that folder's README.
 
 ### Reasoning ("thinking") model support
-- Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget. Two-phase is used only when the model actually reasons in the given configuration: a `thinking_budget` is ignored (with a warning) when reasoning is disabled, e.g. `enable_thinking=False` or `chat_template_kwargs={reasoning_effort:"disabled"}`
+- Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget. Two-phase is used only when the model actually reasons in the given configuration: a `thinking_budget` is ignored (with a warning) when reasoning is disabled, e.g. `enable_thinking=False` or `chat_template_kwargs={reasoning_effort:"disabled"}`. If the model ends its turn during the reasoning, on any end-of-turn id of its `generation_config` (e.g. Luciole `</s>`, Olmo-3 `<|endoftext|>`, not only the tokenizer's EOS), the output is kept as the complete response: no reasoning end tag is appended and no answer phase is run. Otherwise the reasoning end tag is placed exactly once before the answer, even when the model writes it with its own tokenization (e.g. Olmo-3 `</think>` merged with the following newlines, Ministral `[/THINK]` as plain text)
 - `enable_thinking` option
 - Pass-through for arbitrary chat-template kwargs via `chat_template_kwargs` (e.g. `chat_template_kwargs={reasoning_effort:high}` for models like Bielik-11B-v3.1 that gate reasoning on `reasoning_effort` rather than `enable_thinking`)
 - Automatic detection of thinking models and their reasoning tags: `<think>…</think>`, Mistral `[THINK]…[/THINK]` and Apertus v1.5 `<|inner_prefix|>…<|inner_suffix|>` (Apertus reasons only with `enable_thinking=True`)
@@ -222,7 +222,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - FLORES made to work with the parquet version of the dataset
 
 ### Backend, performance & robustness
-- Auto-detect the **Mistral/tekken tokenizer** (no more `LIGHTEVAL_TOKENIZER_MODE`)
+- Auto-detect the **Mistral/tekken tokenizer** (no more `LIGHTEVAL_TOKENIZER_MODE`); chat prompts are passed to vLLM as native token ids (vLLM's Mistral tokenizer would otherwise encode `[INST]`… as plain text), and the default system prompt of the model's chat template is applied (vLLM's Mistral mode ignores it)
 - Context-parallelism support (vLLM ≥ 0.15); fixes for mixing data/pipeline parallelism
 - Compatibility with recent vLLM versions (engine-arg filtering with warnings, logprob/prefix-caching fixes)
 - Memory controls (free the model before the judge, litellm logprob RAM fix, KV-cache length limits)
