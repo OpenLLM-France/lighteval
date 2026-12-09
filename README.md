@@ -204,7 +204,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - Two-phase generation with a separate **thinking budget** (default 5k) so the reasoning trace does not eat into the answer budget. Two-phase is used only when the model actually reasons in the given configuration: a `thinking_budget` is ignored (with a warning) when reasoning is disabled, e.g. `enable_thinking=False` or `chat_template_kwargs={reasoning_effort:"disabled"}`
 - `enable_thinking` option
 - Pass-through for arbitrary chat-template kwargs via `chat_template_kwargs` (e.g. `chat_template_kwargs={reasoning_effort:high}` for models like Bielik-11B-v3.1 that gate reasoning on `reasoning_effort` rather than `enable_thinking`)
-- Automatic detection of thinking models and their reasoning tags: `<think>…</think>` and Mistral `[THINK]…[/THINK]`
+- Automatic detection of thinking models and their reasoning tags: `<think>…</think>`, Mistral `[THINK]…[/THINK]` and Apertus v1.5 `<|inner_prefix|>…<|inner_suffix|>` (Apertus reasons only with `enable_thinking=True`)
 - Channel/harmony reasoning models (e.g. OVHaiLLM Olala, gpt-oss style): reasoning in an `analysis` channel with the answer in a `final` channel is handled like the tag-based models (two-phase budget stopping on the channel boundary, reasoning stripped before scoring, thinking metrics), through a unified reasoning-format abstraction
 - Robust stripping of reasoning traces (including models that prime the opening tag in the generation prompt)
 - Per-generation diagnostics reported automatically on every generative task: `truncation_rate` / `thinking_truncation_rate` (answer or reasoning hit its token budget) and `loop_rate` / `thinking_loop_rate` (answer or reasoning ends in a repetition loop)

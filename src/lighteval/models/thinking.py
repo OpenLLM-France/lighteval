@@ -62,6 +62,15 @@ THINK_END_TAG = "</think>"
 # `reasoning_tags_are_special`).
 DECLARED_REASONING_TAG_PAIRS: list[tuple[str, str]] = [("[THINK]", "[/THINK]")]
 
+# Reasoning tag pairs shipped as dedicated tokens by models whose reasoning is switched on and off
+# through the chat template. Unlike `DECLARED_REASONING_TAG_PAIRS`, their presence is NOT a sign that
+# the model reasons: they also ship with non-reasoning checkpoints, and reasoning checkpoints may have it
+# off by default. They only tell how the model delimits its reasoning; whether it reasons is decided by
+# rendering the chat template (see `detect_thinking_model`). Currently: Apertus (``<|inner_prefix|>``/
+# ``<|inner_suffix|>``, reasoning enabled with ``enable_thinking=True``, which writes "Deliberation:
+# enabled" in the prompt).
+TOGGLED_REASONING_TAG_PAIRS: list[tuple[str, str]] = [("<|inner_prefix|>", "<|inner_suffix|>")]
+
 # Default reasoning budget (in tokens) for thinking models, used when the model args do not
 # set generation_parameters.thinking_budget. Generous by design: reasoning traces are long.
 DEFAULT_THINKING_BUDGET = 5000
@@ -91,11 +100,20 @@ def declared_reasoning_tags(tokenizer) -> Optional[tuple[str, str]]:
     return None
 
 
+def toggled_reasoning_tags(tokenizer) -> Optional[tuple[str, str]]:
+    """The reasoning tag pair this model ships as dedicated tokens, with reasoning toggled through the
+    chat template (e.g. Apertus ``<|inner_prefix|>``), if any. Not by itself a sign that it reasons."""
+    for start, end in TOGGLED_REASONING_TAG_PAIRS:
+        if _tokenizer_has_tokens(tokenizer, start, end):
+            return (start, end)
+    return None
+
+
 def resolve_reasoning_tags(tokenizer) -> tuple[str, str]:
-    """The ``(start, end)`` reasoning tags for this model: its declared dedicated pair if any, else
-    the default ``<think>``/``</think>``. Used for the two-phase stop/split so the tags match what
-    the model actually emits."""
-    return declared_reasoning_tags(tokenizer) or (THINK_START_TAG, THINK_END_TAG)
+    """The ``(start, end)`` reasoning tags for this model: its declared or toggled dedicated pair if
+    any, else the default ``<think>``/``</think>``. Used for the two-phase stop/split so the tags match
+    what the model actually emits."""
+    return declared_reasoning_tags(tokenizer) or toggled_reasoning_tags(tokenizer) or (THINK_START_TAG, THINK_END_TAG)
 
 
 def reasoning_stop_config(tokenizer, end_tag: str) -> tuple[list[int], list[int]]:
@@ -452,6 +470,9 @@ def detect_thinking_model(  # noqa: C901
        they self-emit the tags; nothing is primed in the prompt and there is no toggle. It is
        vocab-based, so it does not need an HF ``chat_template`` and works for vLLM's Mistral/tekken
        tokenizer (which has no ``chat_template`` attribute), hence checked before that guard.
+       Models whose reasoning tokens are *toggled* by the chat template (e.g. Apertus
+       ``<|inner_prefix|>``/``<|inner_suffix|>``, off by default) are instead thinking only when the
+       configured prompt differs from the prompt rendered with ``enable_thinking=False``.
     1. **Primes an open start tag** (e.g. DeepSeek-R1): the configured generation prompt ends inside
        an unclosed ``<think>`` (`prompt_primes_thinking`), so the model must reason first.
     2. **Toggle-responsive template** (e.g. Qwen3): turning thinking *off* changes the generation
@@ -498,6 +519,15 @@ def detect_thinking_model(  # noqa: C901
             add_generation_prompt=True,
             **extra,
         )
+
+    # Signal 0c: the model ships a toggled reasoning tag pair (e.g. Apertus): it reasons exactly when
+    # the configured prompt differs from the prompt rendered with thinking off. With the default
+    # configuration (Apertus reasoning is off unless enable_thinking=True) both renders are equal.
+    if toggled_reasoning_tags(tokenizer) is not None:
+        try:
+            return _render(enable_thinking) != _render(False)
+        except Exception:
+            return False
 
     # Signal 0b: harmony channel reasoning (e.g. OVHaiLLM Olala, gpt-oss): the configured generation
     # prompt primes an open ``analysis`` channel. Detected by rendering, since the channel delimiters
