@@ -48,19 +48,21 @@ How to run (12-shot, as in EuroEval)::
 
     lighteval vllm "model_name=..." "community|scala_fr|12" --custom-tasks community_tasks/scala_fr.py
 
-`scala_fr` evaluates EuroEval's test split, `scala_fr:val` its validation split (EuroEval's
-`--evaluate-val-split`, the "(val)" entries of its leaderboard).
+The test split is evaluated, as for EuroEval's leaderboard (its entries marked "(val)" were
+evaluated on the validation split instead).
 
 Data: EuroEval's own dataset, at the revision pinned by EuroEval, which is private on the Hugging Face
 Hub but readable with the token that the `euroeval` package uses. It is not redistributed: download
 it once into the Hugging Face cache (e.g. with `datasets.load_dataset(HF_REPO, revision=HF_REVISION,
 token=...)`), then run offline. The evaluation runs are derived from it when the task is loaded
 (`hf_dataset_transform`).
+A private, unchanged copy is kept as `OpenLLM-France/ScaLA-fr` (revision
+`c2a64ff2480ae55a41285be9a203bf35153a342c`), should EuroEval's repository or token become unavailable.
 
 Protocol (EuroEval 18.5.1 linguistic-acceptability task, French prompt, as for instruction-tuned
 models):
   * 10 evaluation runs, as EuroEval's iterations: each run scores a bootstrap resample of the
-    evaluated split, with its own 12 few-shot examples drawn from a resample of the train split
+    test split, with its own 12 few-shot examples drawn from a resample of the train split
     (alternating correct and incorrect sentences shorter than 512 characters, then shuffled). The
     resamples reproduce EuroEval's `load_data` and `extract_few_shot_examples` (seed 4242). The
     scores are the mean over the runs, and `<metric>_stderr` the standard error over the runs
@@ -93,7 +95,6 @@ import json
 import random
 import re
 from collections import Counter
-from functools import partial
 
 import numpy as np
 from datasets import Dataset, DatasetDict
@@ -178,26 +179,21 @@ def extract_few_shot_examples(train: list[dict], iteration: int, num_few_shots: 
     return examples
 
 
-def euroeval_iterations(dataset: DatasetDict, split: str = "test") -> DatasetDict:
-    """EuroEval's 10 evaluation runs of `split` ("test" or "val"), with their few-shot examples.
+def euroeval_iterations(dataset: DatasetDict) -> DatasetDict:
+    """EuroEval's 10 evaluation runs of the test split, with their few-shot examples.
 
     Reproduces `euroeval.data_loading.load_data` (bootstrap of the train, val and test splits, in
-    this order, with `np.random.default_rng(4242)`; when the validation split is evaluated, it
-    replaces the test split before the bootstrap). Returns a dataset with a single `test` split, one
-    row per distinct sentence of each run: `iteration`, `index` (row in the evaluated split),
+    this order, with `np.random.default_rng(4242)`). Returns a dataset with a single `test` split,
+    one row per distinct sentence of each run: `iteration`, `index` (row in the test split),
     `count` (number of draws), `text`, `label`, `fewshot_texts` and `fewshot_labels`.
     """
-    if split not in ("test", "val"):
-        raise ValueError(f"Unknown split {split!r}: use 'test' or 'val'.")
-    splits = {name: [dict(row, index=idx) for idx, row in enumerate(dataset[name])] for name in ("train", "val", "test")}
-    if split == "val":
-        splits["test"] = splits["val"]
+    splits = {
+        name: [dict(row, index=idx) for idx, row in enumerate(dataset[name])] for name in ("train", "val", "test")
+    }
     # EuroEval removes the examples with an empty text (from all splits, before bootstrapping).
     splits = {name: [row for row in rows if len(row["text"]) > 0] for name, rows in splits.items()}
     rng = np.random.default_rng(seed=SEED)
-    bootstrap = {
-        name: rng.integers(0, len(rows), size=(NUM_ITERATIONS, len(rows))) for name, rows in splits.items()
-    }
+    bootstrap = {name: rng.integers(0, len(rows), size=(NUM_ITERATIONS, len(rows))) for name, rows in splits.items()}
     columns: dict[str, list] = {
         key: [] for key in ("iteration", "index", "count", "text", "label", "fewshot_texts", "fewshot_labels")
     }
@@ -398,24 +394,22 @@ scala_fr_metrics = CorpusLevelMetricGrouping(
 )
 
 
-def _task(name: str, split: str) -> LightevalTaskConfig:
-    return LightevalTaskConfig(
-        name=name,
-        suite=["community"],
-        prompt_function=scala_fr_prompt,
-        hf_repo=HF_REPO,
-        hf_revision=HF_REVISION,
-        hf_subset="default",
-        hf_dataset_transform=partial(euroeval_iterations, split=split),
-        hf_avail_splits=["test"],
-        evaluation_splits=["test"],
-        few_shots_split=None,
-        few_shots_select=None,
-        generation_size=50,
-        generation_grammar={"type": "json", "value": JSON_SCHEMA},
-        metrics=[scala_fr_metrics],
-        version=0,
-    )
+scala_fr = LightevalTaskConfig(
+    name="scala_fr",
+    suite=["community"],
+    prompt_function=scala_fr_prompt,
+    hf_repo=HF_REPO,
+    hf_revision=HF_REVISION,
+    hf_subset="default",
+    hf_dataset_transform=euroeval_iterations,
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=50,
+    generation_grammar={"type": "json", "value": JSON_SCHEMA},
+    metrics=[scala_fr_metrics],
+    version=0,
+)
 
-
-TASKS_TABLE = [_task("scala_fr", "test"), _task("scala_fr:val", "val")]
+TASKS_TABLE = [scala_fr]

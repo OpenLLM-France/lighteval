@@ -62,28 +62,50 @@ SYNTHETIC = DatasetDict({"train": _split(40, "train"), "val": _split(8, "val"), 
 
 # EuroEval 18.5.1 on SYNTHETIC: few-shot examples (first word of their text) and draws per row index.
 FEWSHOT = {
-    0: ["train6", "train1", "train9", "train18", "train12", "train36", "train5", "train34", "train21", "train7", "train28", "train13"],  # fmt: skip
-    7: ["train21", "train0", "train39", "train26", "train12", "train9", "train4", "train2", "train11", "train34", "train27", "train7"],  # fmt: skip
+    0: [
+        "train6",
+        "train1",
+        "train9",
+        "train18",
+        "train12",
+        "train36",
+        "train5",
+        "train34",
+        "train21",
+        "train7",
+        "train28",
+        "train13",
+    ],  # fmt: skip
+    7: [
+        "train21",
+        "train0",
+        "train39",
+        "train26",
+        "train12",
+        "train9",
+        "train4",
+        "train2",
+        "train11",
+        "train34",
+        "train27",
+        "train7",
+    ],  # fmt: skip
 }
 DRAWS = {
-    "test": {
-        0: {0: 1, 1: 1, 2: 5, 5: 3, 7: 1, 8: 1, 11: 2, 14: 2},
-        7: {0: 1, 1: 2, 3: 2, 4: 1, 8: 1, 11: 2, 12: 1, 13: 2, 14: 2, 15: 2},
-    },
-    "val": {0: {1: 3, 2: 1, 3: 1, 4: 1, 5: 1, 7: 1}, 7: {0: 1, 1: 1, 2: 2, 3: 3, 7: 1}},
+    0: {0: 1, 1: 1, 2: 5, 5: 3, 7: 1, 8: 1, 11: 2, 14: 2},
+    7: {0: 1, 1: 2, 3: 2, 4: 1, 8: 1, 11: 2, 12: 1, 13: 2, 14: 2, 15: 2},
 }
 
 
-@pytest.mark.parametrize("split", ["test", "val"])
-def test_runs_as_euroeval(scala, split):
-    runs = scala.euroeval_iterations(SYNTHETIC, split)["test"]
+def test_runs_as_euroeval(scala):
+    runs = scala.euroeval_iterations(SYNTHETIC)["test"]
     assert sorted(set(runs["iteration"])) == list(range(10))
     for iteration in (0, 7):
         rows = [row for row in runs if row["iteration"] == iteration]
-        assert {row["index"]: row["count"] for row in rows} == DRAWS[split][iteration]
-        assert all(row["text"].startswith(f"{split}{row['index']} ") for row in rows)
+        assert {row["index"]: row["count"] for row in rows} == DRAWS[iteration]
+        assert all(row["text"].startswith(f"test{row['index']} ") for row in rows)
         assert [text.split()[0] for text in rows[0]["fewshot_texts"]] == FEWSHOT[iteration]
-    size = len(SYNTHETIC[split])
+    size = len(SYNTHETIC["test"])
     assert all(sum(c for i, c in zip(runs["iteration"], runs["count"]) if i == it) == size for it in range(10))
 
 
@@ -150,7 +172,12 @@ def test_weighted_edit_distance(scala, source, target, expected):
 @pytest.mark.parametrize(
     "golds,preds,mcc,macro_f1",
     [
-        (["correct", "correct", "incorrect", "incorrect"], ["correct", "incorrect", "incorrect", "incorrect"], 0.5773502691896258, 0.7333333333333334),  # fmt: skip
+        (
+            ["correct", "correct", "incorrect", "incorrect"],
+            ["correct", "incorrect", "incorrect", "incorrect"],
+            0.5773502691896258,
+            0.7333333333333334,
+        ),  # fmt: skip
         (["correct", "incorrect", "correct"], ["correct", "correct", "correct"], 0.0, 0.4),
         (["correct", "incorrect"], ["incorrect", "correct"], -1.0, 0.0),
     ],
@@ -183,10 +210,8 @@ def test_mean_over_runs_weights_draws(scala):
     assert result["mcc_stderr"] == pytest.approx(abs(1.0 - run_0) / 2)
 
 
-def test_tasks_and_transform_are_picklable(scala):
+def test_task_and_metrics_are_picklable(scala):
     assert sys.modules["scala_fr"] is scala
-    names = [task.name for task in scala.TASKS_TABLE]
-    assert names == ["scala_fr", "scala_fr:val"]
-    transform = pickle.loads(pickle.dumps(scala.TASKS_TABLE[1].hf_dataset_transform))
-    assert transform.keywords == {"split": "val"}
+    assert [task.name for task in scala.TASKS_TABLE] == ["scala_fr"]
+    assert pickle.loads(pickle.dumps(scala.TASKS_TABLE[0].hf_dataset_transform)) is scala.euroeval_iterations
     assert pickle.loads(pickle.dumps(scala.CORPUS_FUNCTIONS["macro_f1"])).name == "macro_f1"

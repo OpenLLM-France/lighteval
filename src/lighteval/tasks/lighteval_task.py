@@ -67,6 +67,9 @@ class LightevalTaskConfig:
             Defaults to None (latest).
         hf_filter (Callable[[dict], bool] | None, optional): Filter function to
             apply to dataset items. Defaults to None.
+        hf_dataset_transform (Callable[[DatasetDict], DatasetDict] | None, optional): Function
+            applied to the loaded dataset (after `hf_filter`), returning the dataset to evaluate,
+            e.g. to derive evaluation splits that cannot be published. Defaults to None.
         hf_avail_splits (ListLike[str], optional): Available dataset splits.
             Defaults to ["train", "validation", "test"].
 
@@ -82,8 +85,9 @@ class LightevalTaskConfig:
         generation_size (int | None, optional): Maximum token length for generated
             text. Defaults to None.
         generation_grammar (TextGenerationInputGrammarType | None, optional): Grammar
-            for structured text generation. Only available for TGI and Inference
-            Endpoint models. Defaults to None.
+            for structured text generation. Only available for TGI, Inference
+            Endpoint and vLLM models (on vLLM, not applied to thinking models).
+            Defaults to None.
         stop_sequence (ListLike[str] | None, optional): Sequences that stop text
             generation. Defaults to None.
         num_samples (list[int] | None, optional): Number of samples to generate
@@ -119,6 +123,7 @@ class LightevalTaskConfig:
     # Additional hf dataset config
     hf_revision: str | None = None
     hf_filter: Callable[[dict], bool] | None = None
+    hf_dataset_transform: Callable[[DatasetDict], DatasetDict] | None = None
     hf_avail_splits: ListLike[str] = field(default_factory=lambda: ["train", "validation", "test"])
 
     # Splits
@@ -238,6 +243,7 @@ class LightevalTask:
         self.dataset_config_name = config.hf_subset
         self.dataset_revision = config.hf_revision
         self.dataset_filter = config.hf_filter
+        self.dataset_transform = config.hf_dataset_transform
         self.dataset: DatasetDict | None = None  # Delayed download
         self.evaluation_split = as_list(config.evaluation_splits)
         self._docs = None
@@ -414,9 +420,18 @@ class LightevalTask:
         for doc in eval_docs[:n_samples]:
             num_fewshots = self.dataset_config.num_fewshots
             doc.task_name = self.full_name
-            doc.fewshot_samples = self.fewshot_sampler.sample_fewshot_examples(
-                num_fewshots, 0, formatted_doc=doc, sampler=rnd
-            )
+            if (doc.specific or {}).get("fixed_fewshot_samples"):
+                # The prompt function chose this doc's few-shot examples itself (e.g. a different set
+                # for each evaluation run of a benchmark that averages several runs).
+                if len(doc.fewshot_samples) != num_fewshots:
+                    raise ValueError(
+                        f"Task {self.name} provides {len(doc.fewshot_samples)} few-shot examples per sample, "
+                        f"but {num_fewshots} were requested: use {len(doc.fewshot_samples)} in the task string."
+                    )
+            else:
+                doc.fewshot_samples = self.fewshot_sampler.sample_fewshot_examples(
+                    num_fewshots, 0, formatted_doc=doc, sampler=rnd
+                )
             doc.sampling_methods.extend(self.sampling_methods)
             doc.generation_size = self.generation_size
             doc.use_logits = True
@@ -489,6 +504,9 @@ class LightevalTask:
 
         if task.dataset_filter is not None:
             dataset = dataset.filter(task.dataset_filter)
+
+        if task.dataset_transform is not None:
+            dataset = task.dataset_transform(dataset)
 
         # It returns DatasetDict because we don't specify a split
         return dataset  # type: ignore

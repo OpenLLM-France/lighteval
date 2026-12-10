@@ -184,6 +184,9 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - **MMLU-Pro** generative variant (for instruct/thinking models), with CoT few-shot
 - **GPQA-fr** turned into a generative benchmark
 - **luciole_rag**: citation-aware grounded QA / RAG benchmark
+- **ELTeC** (`community|eltec|8`): French named-entity recognition on 19th-century novels, following the [EuroEval](https://euroeval.com/datasets/french/#eltec) 18.5.1 protocol: JSON answer constrained to EuroEval's schema (vLLM), 8-shot, mean over EuroEval's 10 runs (bootstrap resamples of the test set, each with its own few-shot examples), EuroEval's entity matching. The dataset is rebuilt with EuroEval's script and hosted as the private [`OpenLLM-France/ELTeC-NER-fr`](https://huggingface.co/datasets/OpenLLM-France/ELTeC-NER-fr). Reports EuroEval's `micro_f1` / `micro_f1_no_misc` (which reproduce its scoring of lower-case tags by seqeval) and the standard entity-level `ner_f1` / `ner_f1_no_misc`
+- **ScaLA-fr** (`community|scala_fr|12`): French grammatical acceptability, reproducing [EuroEval](https://euroeval.com/datasets/french/#scala-fr) 18.5.1 (prompts, few-shot examples and runs checked identical): JSON answer `{"label": "oui"|"non"}` constrained with vLLM, 12-shot, MCC and macro-F1 averaged over EuroEval's 10 runs. Uses EuroEval's own (private) dataset from the Hugging Face cache, without redistributing it
+- **INCLUDE-fr, EuroEval protocol** (`community|include_euroeval_fr_v17|5`, `..._v18|5`, and `_val` variants): French regional-knowledge MCQ reproducing [EuroEval](https://euroeval.com/datasets/french/#include-fr) 17.6 (bare letter `a`-`d`, constrained with vLLM) and 18.5.1 (JSON `{"label": "a"}`), with prompts, few-shot examples and runs checked identical to EuroEval's code: 5-shot, MCC and accuracy averaged over EuroEval's 10 runs, on its test or val split. Uses EuroEval's own (private) dataset from the Hugging Face cache, without redistributing it
 - **FLORES-200 instruction variant** (`flores200_instruct`): chat/instruction-style translation with answer extraction
 - Additional settings for Arabic benchmarks
 
@@ -223,6 +226,9 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 
 ### Backend, performance & robustness
 - Auto-detect the **Mistral/tekken tokenizer** (no more `LIGHTEVAL_TOKENIZER_MODE`); chat prompts are passed to vLLM as native token ids (vLLM's Mistral tokenizer would otherwise encode `[INST]`… as plain text), and the default system prompt of the model's chat template is applied (vLLM's Mistral mode ignores it)
+- The task's `generation_grammar` (JSON schema or regex) is applied on **vLLM** with structured outputs (it was only used by TGI / Inference Endpoints); not applied to thinking models
+- A prompt function can choose the few-shot examples of each sample itself (`Doc.specific["fixed_fewshot_samples"]`), e.g. one set per evaluation run
+- A task can transform its dataset once loaded (`hf_dataset_transform` in `LightevalTaskConfig`), e.g. to derive evaluation runs from a dataset that cannot be redistributed
 - Context-parallelism support (vLLM ≥ 0.15); fixes for mixing data/pipeline parallelism
 - Compatibility with recent vLLM versions (engine-arg filtering with warnings, logprob/prefix-caching fixes)
 - Memory controls (free the model before the judge, litellm logprob RAM fix, KV-cache length limits)
@@ -238,6 +244,8 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - **Multiple-choice (MCQ) scoring on the Accelerate/Transformers backend**: fixed an incorrect 2-D slicing of the gathered continuation logits (and stray `-1` padding left in the continuations) that corrupted the log-likelihood comparison across choices.
 - Log-probability computation with recent vLLM (≥ 0.12), broken by prefix caching.
 - **Chat-template detection ignored the model revision**: `uses_chat_template` loaded the tokenizer from the default (`main`) revision instead of the evaluated one, so a non-`main` revision (and, offline, a cache holding only that revision) was mis-detected as having no chat template and the model silently ran in completion mode (generation never stopping). It now reuses the already-loaded tokenizer (Transformers/SGLang) or passes the revision (vLLM), and the warning reports the real error instead of a literal `{e}`.
+- **Generative INCLUDE scoring** (`include_<code>_gen`): the answer letter is read at the start of the answer or in its conclusion ("la réponse est C"), instead of taking the last standalone letter, which picked letters of the explanation or French words (« a », « d'une », « c'est ») and under-scored verbose models (e.g. Luciole-8B-Instruct-1.1, 5-shot French: 0.56 instead of 0.63)
+- **Custom-task files passed with `--custom-tasks` are registered as modules**, so that a corpus-level metric they define can be pickled by the bootstrap stderr (it failed with `PicklingError`)
 - Many other corner-case fixes: IFBench / IFEval-fr, MGSM / MMLU-Pro few-shot CoT, GPQA-fr dataset, stop-sequences, `squad_v2` unanswerable rows, nltk / transformers version robustness, offline judge, and more
 
 ### Packaging

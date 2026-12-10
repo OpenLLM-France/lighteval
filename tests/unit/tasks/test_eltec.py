@@ -101,11 +101,19 @@ def test_extraction(eltec, generation):
     assert eltec.extract_labels_from_generation(TOKENS, generation) == LABELS
 
 
-def test_extraction_longest_span_first_and_invalid_entries(eltec):
+def test_extraction_later_entities_override_and_invalid_entries(eltec):
     generation = json.dumps(
         {"lieu": ["Jean"], "personne": ["Jean Valjean", "Javert"], "autre": ["Paris"], "divers": "Cosette"}
     )
     assert eltec.extract_labels_from_generation(TOKENS, generation) == ["b-per", "i-per"] + ["o"] * 6
+
+
+def test_extraction_matches_substrings_as_euroeval_18_5_1(eltec):
+    tokens = ["Les", "Parisiens", "aiment", "Paris", "."]
+    generation = '{"lieu": ["Paris"]}'
+    assert eltec.extract_labels_from_generation(tokens, generation) == ["o", "b-loc", "o", "b-loc", "o"]
+    # A later word continues an entity only after a token of the same type (here none).
+    assert eltec.extract_labels_from_generation(["à", "Rome", "."], '{"lieu": ["la Rome"]}') == ["o", "o", "o"]
 
 
 @pytest.mark.parametrize("generation", ["", "Je ne sais pas.", "{personne: [Jean]}", '["Jean"]'])
