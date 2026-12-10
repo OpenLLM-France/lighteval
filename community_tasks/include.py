@@ -70,7 +70,10 @@ the ISO 639-1 language code (fr, de, es, ...); pass ``--custom-tasks <this file>
                hybrid
                gen  -> the model GENERATES an answer letter, scored by string matching. This is the
                        INCLUDE paper's instruction-tuned protocol; run it 5-shot (``|5``) to match
-                       the paper's main setting, e.g. ``community|include_fr_gen|5``.
+                       the paper's main setting, e.g. ``community|include_fr_gen|5``. The letter is
+                       read at the start of the answer, else in an explicit conclusion ("la réponse
+                       est C"), else from the only option text the answer quotes (see
+                       `extract_include_answer`).
   Regional-feature variants: insert the cultural-sensitivity split before the variant suffix, e.g.
   ``community|include_fr_agnostic_mcf|0``, ``community|include_fr_non_agnostic_cf|0``,
   ``community|include_fr_culture_gen|5``. Splits are `agnostic` (region-independent), `culture`
@@ -96,6 +99,7 @@ from lighteval.metrics.dynamic_metrics import LogLikelihoodAccMetric
 from lighteval.metrics.metrics_sample import SampleLevelComputation
 from lighteval.metrics.normalizations import LogProbCharNorm, LogProbTokenNorm
 from lighteval.metrics.utils.metric_utils import SampleLevelMetric, SamplingMethod
+from lighteval.models.thinking import DECLARED_REASONING_TAG_PAIRS, THINK_END_TAG, TOGGLED_REASONING_TAG_PAIRS
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
 from lighteval.tasks.multilingual.utils.task_utils import get_metrics_for_formulation
 from lighteval.tasks.requests import Doc
@@ -249,12 +253,14 @@ def _generative_prompt_fn(line, task_name: str = None):
     options = [line["option_a"], line["option_b"], line["option_c"], line["option_d"]]
     body = "\n".join(f"{letter}. {opt}" for letter, opt in zip(_LETTERS, options))
     query = f"{line['question'].strip()}\n{body}\nAnswer with the letter of the correct option (A, B, C, or D)."
+    # The choices are the letters, so that the few-shot examples answer with the letter, as the
+    # instruction asks; the option texts are kept for reading the generated answers.
     return Doc(
         task_name=task_name,
         query=query,
-        choices=options,
+        choices=list(_LETTERS),
         gold_index=int(line["answer"]),
-        specific={field: line.get(field) for field in _META_FIELDS},
+        specific={**{field: line.get(field) for field in _META_FIELDS}, "options": options},
     )
 
 
@@ -265,8 +271,92 @@ def _norm(text) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Ends of a reasoning, in case the answer still contains one (the backends normally remove it).
+_REASONING_END_TAGS = (THINK_END_TAG, *(end for _, end in DECLARED_REASONING_TAG_PAIRS + TOGGLED_REASONING_TAG_PAIRS))
+# Markdown or brackets that may wrap a letter: "**B**", "(B)", "[B]", "## B".
+_WRAP = r"(?:\*\*|__|\(|\[|#+)"
+# What may follow an answer letter. A letter followed by a lowercase word is a word, not an answer:
+# "A priori", "A et C sont vraies", "the answer is a bit tricky".
+_AFTER_LETTER = r"(?:\*\*|__|\)|\]|»|\"|\.|,|;|:|!|\s*$|\s*\n|[ \t]+(?![a-zà-ÿ]))"
+# 1) The answer starts with the letter: "B", "B. text", "**B**", "(B)", "B\n\nExplication : ...".
+_START_LETTER = re.compile(rf"^(?:{_WRAP}|\s)*([A-D]){_AFTER_LETTER}")
+_START_LOWER_LETTER = re.compile(rf"^(?:{_WRAP}|\s)*([a-d])(?:\*\*|__|\)|\]|\.|:|\s*$)")
+# 2) The answer ends with a line holding only the letter: "...\n\n**C.**" (e.g. after a reasoning).
+#    Not when that line ends an enumeration of the options ("A. text\nB. text\nC."), cut by the budget.
+_LINE_LETTER = re.compile(rf"^(?:{_WRAP}|\s)*([A-D])(?:\*\*|__|\)|\]|\.|:)*\s*$")
+_OPTION_LINE = re.compile(rf"^(?:{_WRAP}|\s|-|\*)*[A-D](?:\*\*|__)?[.):]")
+# 3) A conclusion: "La bonne réponse est donc D", "Réponse finale : **A.**", "la réponse devrait être A",
+#    "The correct answer is **C. text**", "Answer: B", "I'll go with A", "la lettre B". The last one is
+#    taken (it follows any reasoning).
+_ARTICLE = r"(?:(?:donc|alors|bien|clairement|probablement|plutôt|thus|therefore|clearly|probably|likely)\s+)*(?:la\s+|l'|the\s+|option\s+|lettre\s+|letter\s+)?"
+_ANSWER_IS_LETTER = re.compile(
+    r"(?:r[ée]ponse|answer|option|choix|choice)\b[^.\n:]{0,40}?"
+    r"(?:\b(?:est|is|serait|sera|devrait\s+être|should\s+be|would\s+be|will\s+be)\b|:|：)"
+    rf"\s*{_WRAP}*\s*{_ARTICLE}{_WRAP}*\s*([A-Da-d]){_AFTER_LETTER}",
+    re.IGNORECASE,
+)
+_CHOSEN_LETTER = re.compile(
+    r"\b(?:lettre|letter|go\s+with|choose|choisis|opte\s+pour)\s+(?:la\s+|l'|the\s+|option\s+)?"
+    rf"{_WRAP}*([A-D]){_AFTER_LETTER}"
+)
+# 4) "La phrase correcte est **D**", "The false proposition is **D. text**" (capital letter only).
+_IS_LETTER = re.compile(
+    rf"\b(?:est|is)\s*:?\s*(?:la\s+|l'|the\s+|option\s+|lettre\s+|letter\s+)?{_WRAP}*\s*([A-D]){_AFTER_LETTER}"
+)
+
+
+_OPTION_MARK = re.compile(r"(?:^|\s)([A-D])[.)]\s")
+
+
+def _last_line_letter(text: str):
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines or (len(lines) > 1 and _OPTION_LINE.match(lines[-2])):
+        return None
+    return _LINE_LETTER.match(lines[-1])
+
+
+def extract_include_answer(text: str, choices: list[str]) -> int | None:
+    """Index of the option chosen by a generated answer, or None if it cannot be read.
+
+    The answer letter is read where models write it: at the start of the answer (most models write
+    the letter, then possibly an explanation), else on its last line, else in its last explicit
+    conclusion ("la réponse est C"). Failing that, the answer is matched to the option text it
+    quotes, if it quotes only one (and does not list the options).
+    """
+    for tag in _REASONING_END_TAGS:
+        if tag in text:
+            text = text.rsplit(tag, 1)[-1]
+    text = text.strip()
+    match = _START_LETTER.match(text) or _START_LOWER_LETTER.match(text) or _last_line_letter(text)
+    if match is None:
+        # Option texts are masked, so that an option quoted in the answer is not read as a conclusion
+        # (e.g. the option "Réponse A : aucune des réponses n'est correcte").
+        masked = text
+        for choice in sorted((str(c).strip() for c in choices), key=len, reverse=True):
+            if len(choice) >= 4:
+                masked = masked.replace(choice, " ")
+        conclusions = sorted(
+            [*_ANSWER_IS_LETTER.finditer(masked), *_CHOSEN_LETTER.finditer(masked)], key=lambda m: m.start()
+        )
+        conclusions = conclusions or list(_IS_LETTER.finditer(masked))
+        match = conclusions[-1] if conclusions else None
+    if match is not None:
+        return _LETTERS.index(match.group(1).upper())
+    if len(set(_OPTION_MARK.findall(text))) >= 2:
+        return None  # the answer lists the options (e.g. a restatement of the question), it does not choose
+    pred = _norm(text)
+    options = [_norm(choice) for choice in choices]
+    exact = [i for i, option in enumerate(options) if option and option == pred]
+    if len(exact) == 1:
+        return exact[0]
+    quoted = [
+        i for i, option in enumerate(options) if option and re.search(rf"(?<!\w){re.escape(option)}(?!\w)", pred)
+    ]
+    return quoted[0] if len(quoted) == 1 else None
+
+
 class IncludeGenerativeMatch(SampleLevelComputation):
-    """Score a generated answer by string matching: the answer letter (A-D), else the option text."""
+    """Score a generated answer: 1 if the option it chooses (see `extract_include_answer`) is the gold one."""
 
     def compute(self, model_response, doc, **kwargs) -> float:
         text = ""
@@ -276,18 +366,7 @@ class IncludeGenerativeMatch(SampleLevelComputation):
                 text = seq[0]
                 break
         gold_idx = doc.gold_index if isinstance(doc.gold_index, int) else doc.gold_index[0]
-        gold_letter = _LETTERS[gold_idx]
-        # 1) explicit letter choice (last standalone A-D = the model's conclusion)
-        letters = re.findall(r"(?<![A-Za-z])([A-Da-d])(?![A-Za-z])", text)
-        if letters:
-            return 1.0 if letters[-1].upper() == gold_letter else 0.0
-        # 2) fallback: the gold option text appears and no other option text does
-        pred = _norm(text)
-        gold = _norm(doc.choices[gold_idx])
-        others = [_norm(c) for i, c in enumerate(doc.choices) if i != gold_idx]
-        if gold and gold in pred and not any(o and o in pred for o in others):
-            return 1.0
-        return 0.0
+        return 1.0 if extract_include_answer(text, doc.specific["options"]) == gold_idx else 0.0
 
 
 include_generative_metric = SampleLevelMetric(
@@ -313,7 +392,7 @@ def _make_generative_task(language_name, code, regional_feature=None):
         generation_size=32,
         metrics=[include_generative_metric],
         stop_sequence=["\n"],
-        version=0,
+        version=1,  # 1: the few-shot examples answer with the letter, not the option text
         **_regional_filter_kwargs(regional_feature),
     )
 
