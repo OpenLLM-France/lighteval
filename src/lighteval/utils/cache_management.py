@@ -167,8 +167,10 @@ class SampleCache:
             return "NO_HASH"
         if full_task_name not in self._task_hashes:
             task_suite, task_name, _ = full_task_name.split("|")
+            # Sorted by full name: the configs are not orderable, and a task can be requested with
+            # several numbers of few-shot examples in the same run (e.g. "task|0" and "task|5").
             task_configs: list[LightevalTaskConfig] = sorted(
-                self.registry.task_to_configs[f"{task_suite}|{task_name}"]
+                self.registry.task_to_configs[f"{task_suite}|{task_name}"], key=lambda config: config.full_name
             )
             config_str = "|".join([task_config.__str__(lite=True) for task_config in task_configs])
             # Replace "<function xxx at 0x7fabd0cf8970>" by just "<function xxx>"

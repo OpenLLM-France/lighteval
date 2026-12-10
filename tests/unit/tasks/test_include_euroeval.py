@@ -123,3 +123,11 @@ def test_iterations_and_scores(ie):
         rows = [item for item in items if item["iteration"] == iteration]
         expected.append(sum(item["count"] * (item["gold"] == item["pred"]) for item in rows) / len(test))
     assert scores["accuracy"] == pytest.approx(sum(expected) / 10)
+
+
+def test_hellaswag_tasks(ie):
+    tasks = {task.name: task for task in ie.TASKS_TABLE}
+    task = tasks["hellaswag_euroeval_fr_v17_val"]
+    assert (task.hf_repo, task.hf_revision) == ie.DATASETS["hellaswag_euroeval_fr"]
+    assert tasks["include_euroeval_fr_v18"].hf_repo == "EuroEval/include-fr-mini"
+    assert len(tasks) == 8
