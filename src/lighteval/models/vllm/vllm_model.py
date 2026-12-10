@@ -532,6 +532,26 @@ class VLLMModelConfig(ModelConfig):
     override_chat_template: bool = None
 
 
+def _structured_outputs(grammar):
+    """vLLM `StructuredOutputsParams` for a task's `generation_grammar`, or None without grammar.
+
+    The grammar follows `huggingface_hub.TextGenerationInputGrammarType` (`type` and `value`, as an
+    object or a dict): `json` / `json_schema` constrain the output to a JSON schema, `regex` to a
+    regular expression.
+    """
+    if grammar is None:
+        return None
+    from vllm.sampling_params import StructuredOutputsParams
+
+    kind = grammar["type"] if isinstance(grammar, dict) else grammar.type
+    value = grammar["value"] if isinstance(grammar, dict) else grammar.value
+    if kind in ("json", "json_schema"):
+        return StructuredOutputsParams(json=value)
+    if kind == "regex":
+        return StructuredOutputsParams(regex=value)
+    raise ValueError(f"Unsupported generation grammar type for vLLM: {kind!r}")
+
+
 @requires("vllm")
 class VLLMModel(LightevalModel):
     def __init__(
@@ -938,6 +958,11 @@ class VLLMModel(LightevalModel):
             inputs = self._truncate_context(inputs, truncation_budget)
 
             if self.is_thinking_model:
+                if any(doc.generation_grammar is not None for doc in split):
+                    logger.warning(
+                        "The generation grammar of the task is not applied to a thinking model (as EuroEval "
+                        "does for reasoning models): its answer is generated freely."
+                    )
                 # Delimit reasoning via the model's reasoning spec: tag pair (stop on the end tag's
                 # string and/or token id) or harmony channels (stop phase 1 on <|channel_end|>, re-open
                 # the final channel, present the combined text with the canonical </think> delimiter).
@@ -968,6 +993,7 @@ class VLLMModel(LightevalModel):
                 max_new_tokens=max_new_tokens,
                 stop_tokens=stop_tokens,
                 returns_logits=False,
+                grammars=[doc.generation_grammar for doc in split],
                 num_samples=num_samples,
             )
 
@@ -1094,12 +1120,24 @@ class VLLMModel(LightevalModel):
         returns_logits: Optional[bool] = False,
         num_samples: int = 1,
         generate: bool = True,
+        grammars: Optional[list] = None,
     ) -> list:
-        """Contains the actual logic of the generation."""
+        """Contains the actual logic of the generation.
+
+        `grammars` (optional, one per input) constrains each generation with vLLM's structured outputs
+        (see `_structured_outputs`); with any grammar, `sampling_params` becomes one per input.
+        """
         if generate:
             sampling_params = self._generation_sampling_params(
                 max_new_tokens, stop_tokens, stop_token_ids, returns_logits, num_samples
             )
+            if grammars is not None and any(grammar is not None for grammar in grammars):
+                per_input = []
+                for grammar in grammars:
+                    params = copy.copy(sampling_params)
+                    params.structured_outputs = _structured_outputs(grammar)
+                    per_input.append(params)
+                sampling_params = per_input
         else:
             sampling_params = SamplingParams(**self.config.generation_parameters.to_vllm_dict())
             sampling_params.temperature = 0
@@ -1113,7 +1151,7 @@ class VLLMModel(LightevalModel):
             @ray.remote(
                 num_gpus=self.tensor_parallel_size * self.pipeline_parallel_size * self.prefill_context_parallel_size
             )
-            def run_inference_one_model(model_args: dict, sampling_params: SamplingParams, requests):
+            def run_inference_one_model(model_args: dict, sampling_params, requests):
                 llm = LLM(**_filter_vllm_kwargs(model_args))
                 return llm.generate(
                     # prompt_token_ids=requests, # vllm 0.10.1
@@ -1124,7 +1162,12 @@ class VLLMModel(LightevalModel):
             # dispatch requests to all self.data_parallel_size workers, in interleaved fashion
             # interleaved important to balance context lengths across workers
             requests = [list(x) for x in distribute(self.data_parallel_size, inputs)]
-            inputs = ((self.model_args, sampling_params, req) for req in requests)
+            if isinstance(sampling_params, list):
+                # Same interleaved distribution as the requests, so each keeps its own parameters.
+                params = [list(x) for x in distribute(self.data_parallel_size, sampling_params)]
+            else:
+                params = [sampling_params] * len(requests)
+            inputs = ((self.model_args, p, req) for p, req in zip(params, requests))
             object_refs = [run_inference_one_model.remote(*x) for x in inputs]
             results = ray.get(object_refs)
             # Invoke ray.shutdown() to prevent hang-ups if subsequent calls required.

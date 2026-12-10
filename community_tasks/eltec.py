@@ -50,7 +50,10 @@ How to run (8-shot, as in EuroEval)::
 
     lighteval vllm "model_name=..." "community|eltec|8" --custom-tasks community_tasks/eltec.py
 
-Protocol (EuroEval named-entity-recognition task, French prompt, as for instruction-tuned models):
+The dataset is private: it needs a Hugging Face token with access to it, or a copy in the cache.
+
+Protocol (EuroEval 18.5.1 named-entity-recognition task, French prompt, as for instruction-tuned
+models):
   * 10 evaluation runs, as EuroEval's iterations: each run scores a bootstrap resample of the test
     split, with its own 8 few-shot examples drawn from a resample of the train split (the dataset's
     `iterations` configuration holds one row per distinct sentence of each run, with its number of draws
@@ -62,10 +65,11 @@ Protocol (EuroEval named-entity-recognition task, French prompt, as for instruct
   * Generation: at most 128 new tokens, constrained to EuroEval's JSON schema (the four keys, each a
     list of at most 5 strings) with vLLM's structured outputs. As in EuroEval, the generation of
     reasoning ("thinking") models is not constrained; other backends ignore the schema.
-  * Extraction: the first flat JSON dictionary of the answer is parsed; each entity string is split
-    on whitespace and matched against contiguous tokens of the sentence (exact match), candidate
-    spans being accepted longest first without overlap; unknown keys and non-list values are
-    ignored.
+  * Extraction (as EuroEval 17.0 to 18.5.1): the first flat JSON dictionary of the answer is parsed
+    (unknown keys and non-list values are ignored), and each word of an entity is matched as a
+    substring of the sentence tokens (see `extract_labels_from_generation`). EuroEval's main branch
+    switched to exact contiguous matching on 2026-12-08, after its 18.5.1 release; the published
+    leaderboard numbers all use the former.
   * Metrics (micro-F1 over entities; `_no_misc`: MISC ('divers') entities removed from both the
     predictions and the gold; EuroEval lists `micro_f1_no_misc` first):
       - `micro_f1`, `micro_f1_no_misc`: EuroEval's numbers. EuroEval passes lower-case tags ("b-per",
@@ -187,30 +191,30 @@ def extract_json_dict(text: str) -> dict | None:
 
 
 def extract_labels_from_generation(tokens: list[str], generation: str) -> list[str]:
-    """Turn the generated JSON into BIO tags aligned with `tokens` (EuroEval's matching rules)."""
+    """Turn the generated JSON into BIO tags aligned with `tokens`, as EuroEval 18.5.1 does.
+
+    Port of `euroeval.task_group_utils.token_classification.extract_labels_from_generation`
+    (releases 17.0 to 18.5.1): every word of an entity is looked for as a substring of every token.
+    Each token containing the entity's first word gets `b-<type>`; a token containing a later word
+    gets `i-<type>` if it is still `o` and the previous token (the last one, for the first token)
+    has the same type.
+    """
     predicted = ["o"] * len(tokens)
     prediction = extract_json_dict(generation)
     if prediction is None:
         return predicted
-    candidates: list[tuple[int, int, str]] = []
     for prompt_label, entities in prediction.items():
         if not isinstance(entities, list) or prompt_label not in TAG_FROM_PROMPT_LABEL:
             continue
         tag = TAG_FROM_PROMPT_LABEL[prompt_label]
         for entity in entities:
-            entity_tokens = str(entity).split()
-            span = len(entity_tokens)
-            if not span:
-                continue
-            for start in range(len(tokens) - span + 1):
-                if tokens[start : start + span] == entity_tokens:
-                    candidates.append((span, start, tag))
-    # Longest spans first; equal lengths keep their order of appearance (stable sort).
-    for span, start, tag in sorted(candidates, key=lambda candidate: -candidate[0]):
-        if any(label != "o" for label in predicted[start : start + span]):
-            continue
-        predicted[start] = f"b-{tag}"
-        predicted[start + 1 : start + span] = [f"i-{tag}"] * (span - 1)
+            for word_idx, word in enumerate(str(entity).split()):
+                for token_idx, token in enumerate(tokens):
+                    if word in token:
+                        if word_idx == 0:
+                            predicted[token_idx] = f"b-{tag}"
+                        elif predicted[token_idx] == "o" and predicted[token_idx - 1][2:] == tag:
+                            predicted[token_idx] = f"i-{tag}"
     return predicted
 
 
