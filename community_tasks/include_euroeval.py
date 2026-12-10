@@ -21,45 +21,50 @@
 # SOFTWARE.
 """
 name:
-INCLUDE-fr (French regional-knowledge MCQ, EuroEval protocol)
+INCLUDE-fr and HellaSwag-fr (French multiple-choice, EuroEval protocol)
 
 dataset:
-EuroEval/include-fr-mini
+EuroEval/include-fr-mini, EuroEval/hellaswag-fr-mini
 
 abstract:
 EuroEval's French INCLUDE: 4-option multiple-choice questions from French exams, taken from
 `CohereLabs/include-base-44` (French): its validation split gives EuroEval's train split (22
 questions), and its test split EuroEval's val (64) and test (318) splits, after removing questions
-shorter than 30 characters. The model answers with the letter of the option.
+shorter than 30 characters. EuroEval's French HellaSwag: 4 endings of a situation, from the Okapi
+translation of HellaSwag (`jon-tow/okapi_hellaswag`, French validation split), with 1024 train, 256
+val and 2048 test questions. The model answers with the letter of the option.
 
 languages:
 french
 
 tags:
-knowledge, multiple-choice, french
+knowledge, common-sense, multiple-choice, french
 
 paper:
 https://euroeval.com/datasets/french/#include-fr
+https://euroeval.com/datasets/french/#hellaswag-fr
 
 --------------------------------------------------------------------------------------------------
 How to run (5-shot, as in EuroEval)::
 
     lighteval vllm "model_name=..." "community|include_euroeval_fr_v17|5" --custom-tasks community_tasks/include_euroeval.py
 
-Tasks, for the two versions of EuroEval's protocol and the two evaluated splits:
+Tasks, for the two datasets (``include_euroeval_fr``, ``hellaswag_euroeval_fr``), the two versions of
+EuroEval's protocol and the two evaluated splits (with the INCLUDE-fr names):
   * ``include_euroeval_fr_v17``: EuroEval 17.6 (the version of Luciole's leaderboard entries), the
     answer is a bare letter, "a", "b", "c" or "d";
   * ``include_euroeval_fr_v18``: EuroEval 18.5.1 (from 18.3), the answer is JSON, {"label": "a"};
-  * with ``_val``: the val split (64 questions), which EuroEval evaluates for the leaderboard entries
-    marked "(val)", such as Luciole's; otherwise the test split (318 questions).
+  * with ``_val``: the val split (INCLUDE-fr: 64 questions, HellaSwag-fr: 256), which EuroEval
+    evaluates for the leaderboard entries marked "(val)", such as Luciole's; otherwise the test split
+    (INCLUDE-fr: 318 questions, HellaSwag-fr: 2048).
 
-Data: EuroEval's own dataset, at the revision pinned by EuroEval (from 18.4), which is private on the
+Data: EuroEval's own datasets, at the revisions pinned by EuroEval (from 18.4), which are private on the
 Hugging Face Hub but readable with the token that the `euroeval` package uses. It is not
 redistributed: download it once into the Hugging Face cache (e.g. with
-`datasets.load_dataset(HF_REPO, revision=HF_REVISION, token=...)`), then run offline. The evaluation
+`datasets.load_dataset(repo, revision=revision, token=...)`, see `DATASETS`), then run offline. The evaluation
 runs are derived from it when the task is loaded (`hf_dataset_transform`).
 
-Protocol (EuroEval knowledge task, French prompt, as for instruction-tuned models):
+Protocol (EuroEval knowledge and common-sense tasks, French prompt, as for instruction-tuned models):
   * 10 evaluation runs, as EuroEval's iterations: each run scores a bootstrap resample of the
     evaluated split, with its own 5 few-shot examples drawn from a resample of the train split
     (one per label in turn, a, b, c, d, then shuffled). The resamples reproduce EuroEval's
@@ -107,6 +112,13 @@ from lighteval.tasks.requests import Doc, SamplingMethod
 
 HF_REPO = "EuroEval/include-fr-mini"
 HF_REVISION = "ed08b6d79135dba0956d344997779d844922819f"
+# EuroEval's multiple-choice datasets evaluated with this protocol: task prefix -> (repository, revision).
+# HellaSwag-fr is EuroEval's common-sense task, with the same prompt, labels and few-shot examples as
+# its knowledge task (INCLUDE-fr).
+DATASETS = {
+    "include_euroeval_fr": (HF_REPO, HF_REVISION),
+    "hellaswag_euroeval_fr": ("EuroEval/hellaswag-fr-mini", "22ce3fbeaebca06f2eec93ebec0cb5f3b56dd79b"),
+}
 
 SEED = 4242
 NUM_ITERATIONS = 10
@@ -408,7 +420,7 @@ def _metrics(version: str) -> CorpusLevelMetricGrouping:
     )
 
 
-def _task(version: str, split: str) -> LightevalTaskConfig:
+def _task(prefix: str, version: str, split: str) -> LightevalTaskConfig:
     def prompt_fn(line: dict, task_name: str | None = None) -> Doc:
         return include_euroeval_prompt(line, task_name, version=version)
 
@@ -416,11 +428,11 @@ def _task(version: str, split: str) -> LightevalTaskConfig:
         return euroeval_iterations(dataset, version=version, split=split)
 
     return LightevalTaskConfig(
-        name=f"include_euroeval_fr_{version}" + ("_val" if split == "val" else ""),
+        name=f"{prefix}_{version}" + ("_val" if split == "val" else ""),
         suite=["community"],
         prompt_function=prompt_fn,
-        hf_repo=HF_REPO,
-        hf_revision=HF_REVISION,
+        hf_repo=DATASETS[prefix][0],
+        hf_revision=DATASETS[prefix][1],
         hf_subset="default",
         hf_dataset_transform=dataset_transform,
         hf_avail_splits=["test"],
@@ -434,4 +446,6 @@ def _task(version: str, split: str) -> LightevalTaskConfig:
     )
 
 
-TASKS_TABLE = [_task(version, split) for version in VERSIONS for split in ("test", "val")]
+TASKS_TABLE = [
+    _task(prefix, version, split) for prefix in DATASETS for version in VERSIONS for split in ("test", "val")
+]
