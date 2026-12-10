@@ -182,6 +182,66 @@ def channel_reasoning_ids(tokenizer) -> Optional[dict]:
     return {"start": start, "end": end, "content": content, "analysis": analysis, "final": final}
 
 
+def _split_channels(ids: list[int], start: int, end: int, content: int) -> list[tuple[list[int], list[int]]]:
+    """Split generated ids into (name ids, body ids) channels; the first may have been opened by the prompt."""
+    channels: list[tuple[list[int], list[int]]] = []
+    name: list[int] = []
+    body: list[int] = []
+    in_body = False
+    for tok in ids:
+        if tok in (start, end):
+            if in_body:
+                channels.append((name, body))
+            name, body, in_body = [], [], False
+        elif tok == content and not in_body:
+            in_body = True
+        elif in_body:
+            body.append(tok)
+        else:
+            name.append(tok)
+    if in_body:
+        channels.append((name, body))
+    return channels
+
+
+def channel_output_text(token_ids, tokenizer, channel_ids: dict) -> Optional[str]:
+    """The text of a single-phase generation of a channel model, without the channel names.
+
+    The channel delimiters are special tokens, stripped when decoding, but the channel *names* are
+    plain tokens: decoding ``<|channel_start|>final<|content|>C<|channel_end|>`` gives ``finalC``.
+    This parses the generated ids into channels (a name, then a body after ``<|content|>``; the
+    first channel may have been opened by the prompt, so its name may start the output or be absent),
+    and returns the body of the last ``final`` channel (or of the last channel if none is named
+    ``final``), preceded by the ``analysis`` bodies and the canonical ``</think>`` delimiter when the
+    model reasoned, like the two-phase output. Returns None when the output has no channel structure.
+
+    Args:
+        token_ids: The generated token ids.
+        tokenizer: The model tokenizer, used to decode the names and bodies.
+        channel_ids: The channel token ids, from `channel_reasoning_ids`.
+
+    Returns:
+        The answer text (with the reasoning before ``</think>``), or None.
+    """
+    ids = list(token_ids)
+    if channel_ids["content"] not in ids:
+        return None
+    channels = [
+        (tokenizer.decode(name, skip_special_tokens=True).strip(), body)
+        for name, body in _split_channels(ids, channel_ids["start"], channel_ids["end"], channel_ids["content"])
+    ]
+    if not channels:
+        return None
+    finals = [body for name, body in channels if name == ANSWER_CHANNEL]
+    answer = tokenizer.decode(finals[-1] if finals else channels[-1][1], skip_special_tokens=True)
+    reasoning = [
+        tokenizer.decode(body, skip_special_tokens=True) for name, body in channels if name == REASONING_CHANNEL
+    ]
+    if reasoning:
+        return "\n".join(reasoning) + THINK_END_TAG + answer
+    return answer
+
+
 def _prompt_opens_analysis_channel(rendered_prompt: str) -> bool:
     """Whether a rendered generation prompt primes an *open* ``analysis`` channel (e.g. Olala).
 

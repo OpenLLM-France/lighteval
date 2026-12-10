@@ -44,6 +44,8 @@ from lighteval.models.model_output import ModelResponse
 from lighteval.models.thinking import (
     DEFAULT_THINKING_BUDGET,
     ThinkingGenSample,
+    channel_output_text,
+    channel_reasoning_ids,
     ensure_reasoning_tags_decodable,
     resolve_is_thinking_model,
     resolve_reasoning_spec,
@@ -644,6 +646,8 @@ class VLLMModel(LightevalModel):
         # channels (e.g. Olala). Drives the two-phase stop/split (see _greedy_until).
         self.reasoning_spec = resolve_reasoning_spec(self.tokenizer)
         self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)  # tag pair, for the check below
+        # Channel models: single-phase outputs are re-decoded without the channel names (see _greedy_until).
+        self._channel_ids = channel_reasoning_ids(self.tokenizer) if self.reasoning_spec.is_channel else None
         if self.is_thinking_model:
             logger.info(
                 "Detected a thinking model: reasoning will be generated with a separate budget "
@@ -1000,6 +1004,15 @@ class VLLMModel(LightevalModel):
             for i, vllm_output in enumerate(vllm_outputs):
                 output_token_ids = [outputs.token_ids for outputs in vllm_output.outputs]
                 result = [output.text for output in vllm_output.outputs]
+                if self._channel_ids is not None:
+                    # The channel delimiters are stripped when decoding but not the channel names
+                    # ("finalC" for <|channel_start|>final<|content|>C): keep the answer channel.
+                    result = [
+                        text
+                        if (parsed := channel_output_text(ids, self.tokenizer, self._channel_ids)) is None
+                        else parsed
+                        for text, ids in zip(result, output_token_ids)
+                    ]
                 input_token_ids = vllm_output.prompt_token_ids
 
                 cur_response = ModelResponse(
