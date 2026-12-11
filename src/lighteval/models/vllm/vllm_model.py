@@ -50,6 +50,7 @@ from lighteval.models.thinking import (
     resolve_is_thinking_model,
     resolve_reasoning_spec,
     resolve_reasoning_tags,
+    thinking_answer_budget,
     two_phase_generate,
 )
 from lighteval.models.utils import _simplify_name, uses_chat_template
@@ -944,6 +945,12 @@ class VLLMModel(LightevalModel):
                 stop_tokens = split[0].stop_sequences or []
 
             max_new_tokens = self.config.generation_parameters.max_new_tokens or split[0].generation_size
+            max_new_tokens = thinking_answer_budget(
+                split[0],
+                max_new_tokens,
+                self.is_thinking_model,
+                overridden=bool(self.config.generation_parameters.max_new_tokens),
+            )
             num_samples = split[0].num_samples
 
             context = [self.prompt_manager.prepare_prompt(doc) for doc in split]

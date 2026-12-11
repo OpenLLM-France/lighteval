@@ -85,8 +85,9 @@ models):
 Differences with EuroEval:
   * Generation parameters come from the lighteval model arguments; EuroEval uses greedy decoding
     unless the model's generation config sets the temperature, top-p, top-k or repetition penalty.
-  * Reasoning models: EuroEval allows 8192 new tokens in all; here the reasoning has its own budget
-    (`thinking_budget`) and the answer 128 tokens.
+  * Reasoning models: EuroEval allows 8192 new tokens in all (no 128-token limit on the answer);
+    here the reasoning has its own budget (`thinking_budget`, default 5000) and the answer the rest
+    of the 8192 tokens (3192 with the default reasoning budget).
   * Base (non-chat) models get EuroEval's instruction prompt as plain text, not its base-model prompt.
   * The dataset is rebuilt from the source release with the novels processed in sorted order (the
     original script depends on Python's hash seed); its sentences may differ from EuroEval's private
@@ -104,6 +105,7 @@ from datasets import Dataset, DatasetDict
 
 from lighteval.metrics.metrics_sample import SampleLevelComputation
 from lighteval.metrics.utils.metric_utils import CorpusLevelMetricGrouping
+from lighteval.models.thinking import DEFAULT_THINKING_BUDGET
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
 from lighteval.tasks.requests import Doc, SamplingMethod
 
@@ -116,6 +118,11 @@ NUM_FEW_SHOT_EXAMPLES = 8
 SEED = 4242
 # The B- tags of EuroEval's NER task, in the order of its labels.
 B_LABELS = ["b-loc", "b-org", "b-per", "b-misc"]
+
+# EuroEval lifts the answer limit of reasoning models: they get 8192 new tokens in all (reasoning and
+# answer). Here the reasoning has its own budget, so with the default one the answer gets the rest.
+EUROEVAL_REASONING_MAX_TOKENS = 8192
+THINKING_GENERATION_SIZE = EUROEVAL_REASONING_MAX_TOKENS - DEFAULT_THINKING_BUDGET
 
 # Prompt labels of EuroEval's French NER template, in its order (used for the keys of the JSON).
 PROMPT_LABELS = {"per": "personne", "loc": "lieu", "org": "organisation", "misc": "divers"}
@@ -366,9 +373,10 @@ eltec = LightevalTaskConfig(
     few_shots_split=None,
     few_shots_select=None,
     generation_size=128,
+    thinking_generation_size=THINKING_GENERATION_SIZE,
     generation_grammar={"type": "json", "value": JSON_SCHEMA},
     metrics=[eltec_metrics],
-    version=0,
+    version=1,
 )
 
 
@@ -443,9 +451,10 @@ eltec_val = LightevalTaskConfig(
     few_shots_split=None,
     few_shots_select=None,
     generation_size=128,
+    thinking_generation_size=THINKING_GENERATION_SIZE,
     generation_grammar={"type": "json", "value": JSON_SCHEMA},
     metrics=[eltec_metrics],
-    version=0,
+    version=1,
 )
 
 TASKS_TABLE = [eltec, eltec_val]

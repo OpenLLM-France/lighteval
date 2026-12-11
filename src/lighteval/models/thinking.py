@@ -628,6 +628,21 @@ def detect_thinking_model(  # noqa: C901
     return rendered_on != rendered_off and (tags[0] in rendered_off or tags[0] in rendered_on)
 
 
+def thinking_answer_budget(
+    doc, answer_budget: Optional[int], is_thinking_model: bool, overridden: bool = False
+) -> Optional[int]:
+    """Answer budget for ``doc``: ``answer_budget``, or for a thinking model the task's own one.
+
+    For a thinking model, the task's ``thinking_generation_size`` (copied to the doc) replaces
+    ``answer_budget`` unless the budget was set explicitly by the user (``overridden``, e.g.
+    ``max_new_tokens`` in the model arguments).
+    """
+    if not is_thinking_model or overridden:
+        return answer_budget
+    thinking_size = getattr(doc, "thinking_generation_size", None)
+    return answer_budget if thinking_size is None else thinking_size
+
+
 def resolve_is_thinking_model(
     tokenizer,
     use_chat_template: bool,

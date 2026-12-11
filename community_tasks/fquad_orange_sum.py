@@ -92,8 +92,9 @@ instruction-tuned models):
 Differences with EuroEval:
   * Generation parameters come from the lighteval model arguments; EuroEval uses greedy decoding
     unless the model's generation config sets the temperature, top-p, top-k or repetition penalty.
-  * Reasoning models: EuroEval allows 8192 new tokens in all; here the reasoning has its own budget
-    (`thinking_budget`) and the answer 32 or 256 tokens.
+  * Reasoning models: EuroEval allows 8192 new tokens in all (no 32- or 256-token limit on the
+    answer); here the reasoning has its own budget (`thinking_budget`, default 5000) and the answer
+    the rest of the 8192 tokens (3192 with the default reasoning budget).
   * Base (non-chat) models get EuroEval's instruction prompt as plain text, not its base-model prompt
     (which ends the few-shot examples with "Réponse en 3 mots maximum:" or "Résumé:", and stops at a
     blank line).
@@ -113,6 +114,7 @@ from sacrebleu.metrics import CHRF
 
 from lighteval.metrics.metrics_sample import SampleLevelComputation
 from lighteval.metrics.utils.metric_utils import CorpusLevelMetricGrouping
+from lighteval.models.thinking import DEFAULT_THINKING_BUDGET
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
 from lighteval.tasks.requests import Doc, SamplingMethod
 
@@ -127,6 +129,11 @@ DATASETS = {
 }
 NUM_FEW_SHOT = {"fquad": 4, "orange_sum": 1}
 GENERATION_SIZE = {"fquad": 32, "orange_sum": 256}
+
+# EuroEval lifts the answer limit of reasoning models: they get 8192 new tokens in all (reasoning and
+# answer). Here the reasoning has its own budget, so with the default one the answer gets the rest.
+EUROEVAL_REASONING_MAX_TOKENS = 8192
+THINKING_GENERATION_SIZE = EUROEVAL_REASONING_MAX_TOKENS - DEFAULT_THINKING_BUDGET
 
 FQUAD_INSTRUCTION = "Texte: {text}\n\nRépondez à la question suivante sur le texte ci-dessus en 3 mots maximum.\n\nQuestion: {question}"
 ORANGE_SUM_INSTRUCTION = "Document: {text}\n\nRédigez un résumé du document ci-dessus."
@@ -399,8 +406,9 @@ def _task(task: str, split: str = "test") -> LightevalTaskConfig:
         few_shots_split=None,
         few_shots_select=None,
         generation_size=GENERATION_SIZE[task],
+        thinking_generation_size=THINKING_GENERATION_SIZE,
         metrics=[_metrics(task)],
-        version=0,
+        version=1,
     )
 
 

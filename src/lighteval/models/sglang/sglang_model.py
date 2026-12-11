@@ -38,6 +38,7 @@ from lighteval.models.thinking import (
     ensure_reasoning_tags_decodable,
     resolve_is_thinking_model,
     resolve_reasoning_tags,
+    thinking_answer_budget,
     two_phase_generate,
 )
 from lighteval.models.utils import _simplify_name, uses_chat_template
@@ -295,6 +296,7 @@ class SGLangModel(LightevalModel):
                 stop_tokens = split[0].stop_sequences
 
             max_new_tokens = split[0].generation_size  # could be none
+            max_new_tokens = thinking_answer_budget(split[0], max_new_tokens, self.is_thinking_model)
             num_samples = split[0].num_samples
 
             contexts = [self.prompt_manager.prepare_prompt(doc) for doc in split]
