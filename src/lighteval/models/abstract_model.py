@@ -21,6 +21,7 @@
 # SOFTWARE.
 
 import json
+import os
 import re
 from abc import ABC, abstractmethod
 from typing import Optional, Union
@@ -86,7 +87,13 @@ class ModelConfig(BaseModel, extra="forbid"):
 
     generation_parameters: GenerationParameters = GenerationParameters()
     system_prompt: str | None = None
-    cache_dir: str = "~/.cache/huggingface/lighteval"
+    enable_thinking: bool | None = (
+        None  # whether to enable thinking mode in chat template (for models that support it). None means use the model's default.
+    )
+    chat_template_kwargs: dict | None = (
+        None  # extra kwargs forwarded to the tokenizer's apply_chat_template, e.g. {"reasoning_effort": "high"} for Bielik.
+    )
+    cache_dir: str = os.path.join(os.environ.get("HF_HOME", "~/.cache/huggingface"), "lighteval")
 
     @classmethod
     def from_path(cls, path: str):
@@ -133,24 +140,29 @@ class ModelConfig(BaseModel, extra="forbid"):
                 'model': {'model_name': 'gpt2', 'use_cache': True, 'generation_parameters': {'temperature': 0.7}},
             }
         """
-        # Looking for generation_parameters in the model_args
-        generation_parameters_dict = None
-        pattern = re.compile(r"(\w+)=(\{.*\}|[^,]+)")
-        matches = pattern.findall(args)
-        for key, value in matches:
+        # Parse the nested JSON-like fields first (generation_parameters, chat_template_kwargs,
+        # engine_kwargs), then strip them out so the remaining comma-separated args can be split
+        # naively. The pattern is non-greedy so several {...} fields in the same string do not get
+        # merged into one. A field given several times is merged (later keys win), so e.g.
+        # "generation_parameters={temperature:0.8},generation_parameters={thinking_budget:16384}"
+        # keeps both settings.
+        nested_dict_keys = ("generation_parameters", "chat_template_kwargs", "engine_kwargs")
+        nested_values: dict = {}
+        pattern = re.compile(r"(\w+)=(\{.*?\}|[^,]+)")
+        for key, value in pattern.findall(args):
             key = key.strip()
-            if key == "generation_parameters":
+            if key in nested_dict_keys:
                 # Keys must be quoted (since they are strings)
-                gen_params = re.sub(r"(\w+):", r'"\1":', value)
+                parsed = re.sub(r"(\w+):", r'"\1":', value)
                 # for k, v where v are strings, we quote them too
-                gen_params = re.sub(r":\s*([A-Za-z_][\w.-]*)\s*(?=[,}])", r':"\1"', gen_params)
-                generation_parameters_dict = json.loads(gen_params)
+                parsed = re.sub(r":\s*([A-Za-z_][\w.-]*)\s*(?=[,}])", r':"\1"', parsed)
+                nested_values[key] = {**nested_values.get(key, {}), **json.loads(parsed)}
 
-        args = re.sub(r"generation_parameters=\{.*?\},?", "", args).strip(",")
-        model_config = {k.split("=")[0]: k.split("=")[1] if "=" in k else True for k in args.split(",")}
-
-        if generation_parameters_dict is not None:
-            model_config["generation_parameters"] = generation_parameters_dict
+        for key in nested_dict_keys:
+            args = re.sub(rf"{key}=\{{.*?\}},?", "", args)
+        args = args.strip(",")
+        model_config = {k.split("=")[0]: k.split("=")[1] if "=" in k else True for k in args.split(",") if k}
+        model_config.update(nested_values)
 
         return model_config
 
@@ -250,7 +262,15 @@ class LightevalModel(ABC):
         1) It better aligns with how LLM predicts tokens
         2) Works in case len(tok(context,cont)) != len(tok(context)) + len(tok(continuation)).
         E.g this can happen for chinese if no space is used between context/continuation
+
+        The context can also be given as token ids, as rendered by tokenizers whose chat template
+        returns ids (vLLM's Mistral tokenizer): it is then used as is and the continuations are
+        encoded separately, as in pairwise mode.
         """
+        if isinstance(context, list):
+            continuation_enc = [self.tok_encode(cont, add_special_tokens=False) for cont in continuations]
+            return [list(context)] * len(continuation_enc), continuation_enc
+
         n_spaces = len(context) - len(context.rstrip())
         if n_spaces > 0:
             continuations = [context[-n_spaces:] + cont for cont in continuations]

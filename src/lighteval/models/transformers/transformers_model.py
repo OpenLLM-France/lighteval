@@ -46,9 +46,19 @@ from transformers.generation.utils import GenerateOutput
 
 from lighteval.data import GenerativeTaskDataset, LoglikelihoodDataset
 from lighteval.models.abstract_model import LightevalModel, ModelConfig
+from lighteval.models.loop_stop import LoopStopConfig
 from lighteval.models.model_output import (
     Batch,
     ModelResponse,
+)
+from lighteval.models.thinking import (
+    DEFAULT_THINKING_BUDGET,
+    ThinkingGenSample,
+    ensure_reasoning_tags_decodable,
+    resolve_is_thinking_model,
+    resolve_reasoning_tags,
+    thinking_answer_budget,
+    two_phase_generate,
 )
 from lighteval.models.utils import _get_dtype, _get_model_sha, _simplify_name, uses_chat_template
 from lighteval.tasks.prompt_manager import PromptManager
@@ -234,8 +244,34 @@ class TransformersModel(LightevalModel):
             model_size = -1
 
         self.prompt_manager = PromptManager(
-            use_chat_template=self.use_chat_template, tokenizer=self.tokenizer, system_prompt=config.system_prompt
+            use_chat_template=self.use_chat_template,
+            tokenizer=self.tokenizer,
+            system_prompt=config.system_prompt,
+            enable_thinking=config.enable_thinking,
+            chat_template_kwargs=config.chat_template_kwargs,
         )
+
+        # Decide whether to use two-phase thinking generation, so the reasoning
+        # (<think>...</think>) and the answer are budgeted separately (see _padded_greedy_until).
+        self.is_thinking_model = resolve_is_thinking_model(
+            self.tokenizer,
+            self.use_chat_template,
+            config.enable_thinking,
+            config.generation_parameters.thinking_budget is not None,
+            config.chat_template_kwargs,
+        )
+        # Reasoning tags this model actually emits (``<think>``/``</think>`` by default, or e.g.
+        # Mistral ``[THINK]``/``[/THINK]`` when declared as special tokens).
+        self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)
+        if self.is_thinking_model:
+            logger.info(
+                "Detected a thinking model: reasoning will be generated with a separate budget "
+                f"(thinking_budget={self.config.generation_parameters.thinking_budget or DEFAULT_THINKING_BUDGET}) "
+                f"and generation_size will apply only to the answer after {self.reasoning_tags[1]}."
+            )
+            # Special reasoning tags would be stripped when decoding with skip_special_tokens and
+            # break the two-phase stop/split, so fail fast instead of scoring garbage.
+            ensure_reasoning_tags_decodable(self.tokenizer, self.reasoning_tags, self.skip_special_tokens)
 
         # Initialize cache for tokenization and predictions
         self._cache = SampleCache(config)
@@ -299,7 +335,26 @@ class TransformersModel(LightevalModel):
             use_chat_template=self.use_chat_template,
             tokenizer=self.tokenizer,
             system_prompt=config.system_prompt if config else None,
+            enable_thinking=config.enable_thinking if config else None,
+            chat_template_kwargs=config.chat_template_kwargs if config else None,
         )
+
+        # Decide whether to use two-phase thinking generation, so the reasoning
+        # (<think>...</think>) and the answer are budgeted separately (see _padded_greedy_until).
+        self.is_thinking_model = resolve_is_thinking_model(
+            self.tokenizer,
+            self.use_chat_template,
+            config.enable_thinking if config else None,
+            config is not None and config.generation_parameters.thinking_budget is not None,
+            config.chat_template_kwargs if config else None,
+        )
+        # Reasoning tags this model actually emits (``<think>``/``</think>`` by default, or e.g.
+        # Mistral ``[THINK]``/``[/THINK]`` when declared as dedicated tokens).
+        self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)
+        if self.is_thinking_model:
+            # Special reasoning tags would be stripped when decoding with skip_special_tokens and
+            # break the two-phase stop/split, so fail fast instead of scoring garbage.
+            ensure_reasoning_tags_decodable(self.tokenizer, self.reasoning_tags, self.skip_special_tokens)
 
         # Initialize cache for tokenization and predictions
         self._cache = SampleCache(config) if config else None
@@ -680,7 +735,7 @@ class TransformersModel(LightevalModel):
                     # NOTE: we are assuming all items in a batch behave similarly (same
                     # stop_tokens and max_tokens genrated) which is not necessarily
                     # the case! Because of that we only use batch size of 1
-                    stop_tokens = [self.tokenizer.eos_token] + batch[0].stop_sequences
+                    stop_tokens = [self.tokenizer.eos_token] + list(batch[0].stop_sequences)
 
                 max_new_tokens = batch[0].generation_size
                 num_samples = batch[0].num_samples
@@ -718,6 +773,31 @@ class TransformersModel(LightevalModel):
                         if max_new_tokens < 1:
                             max_new_tokens = 1
 
+                # For thinking models, generate the reasoning and the answer in two phases with
+                # separate budgets (see lighteval.models.thinking). generation_size (batch[0]) is
+                # the answer budget; the reasoning gets its own thinking_budget.
+                if self.is_thinking_model:
+                    thinking_budget = self.config.generation_parameters.thinking_budget or DEFAULT_THINKING_BUDGET
+                    raw_inputs = [
+                        ids[mask.bool()].tolist()
+                        for ids, mask in zip(tokenized["input_ids"], tokenized["attention_mask"])
+                    ]
+                    results.extend(
+                        two_phase_generate(
+                            inputs=raw_inputs,
+                            context=contexts,
+                            thinking_budget=thinking_budget,
+                            answer_budget=thinking_answer_budget(batch[0], batch[0].generation_size, True),
+                            num_samples=num_samples,
+                            generate_fn=self._thinking_generate_fn,
+                            close_tag_ids=self.tokenizer.encode(self.reasoning_tags[1], add_special_tokens=False),
+                            end_tag=self.reasoning_tags[1],
+                            loop_stop=LoopStopConfig.from_generation_parameters(self.config.generation_parameters),
+                            decode_fn=self.tokenizer.decode,
+                        )
+                    )
+                    continue
+
                 prepared_batch = Batch(
                     input_ids=tokenized["input_ids"],
                     input_lengths=[len(item == 1) for item in tokenized["attention_mask"]],
@@ -737,6 +817,80 @@ class TransformersModel(LightevalModel):
                 results.extend(cur_reponses)
 
         return dataset.get_original_order(results)
+
+    def _thinking_generate_fn(
+        self,
+        inputs: list[list[int]],
+        max_new_tokens: Optional[int],
+        stop_tokens: list[str],
+        stop_thinking_token_ids: list[int],
+        num_samples: int,
+    ) -> list[list[ThinkingGenSample]]:
+        """Backend primitive for two_phase_generate (see lighteval.models.thinking).
+
+        This backend stops on the end-tag *string* (``stop_thinking_token_ids`` is only used by backends that
+        support token-id stops; a model needing it is rejected up front by
+        ``ensure_reasoning_tags_decodable`` with token_id_stop_supported=False).
+
+        Builds a left-padded batch from the raw token ids and runs the standard padded generation.
+        _generate_padded already splits the decoded text at each stop string, so re-encoding that
+        text yields token ids consistent with it and free of the </think> stop, as the
+        two_phase_generate contract requires.
+        """
+        pad_id = (
+            self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else self.tokenizer.eos_token_id
+        )
+        maxlen = max(len(x) for x in inputs)
+        input_ids_rows = []
+        attn_rows = []
+        for x in inputs:
+            pad_len = maxlen - len(x)
+            input_ids_rows.append([pad_id] * pad_len + list(x))
+            attn_rows.append([0] * pad_len + [1] * len(x))
+        input_ids = torch.tensor(input_ids_rows, dtype=torch.long, device=self.device)
+        attention_mask = torch.tensor(attn_rows, dtype=torch.long, device=self.device)
+
+        # Bound the budget to the room left in the context window (never below 1 token).
+        room = self.max_length - maxlen
+        budget = room if max_new_tokens is None else min(max_new_tokens, room)
+        budget = max(1, budget)
+
+        batch = Batch(
+            input_ids=input_ids,
+            input_mask=attention_mask,
+            input_lengths=[len(x) for x in inputs],
+            truncated=[0] * len(inputs),
+            padded=[maxlen - len(x) for x in inputs],
+        )
+        # Chat models still stop on EOS; add the requested stops (e.g. </think>) on top.
+        all_stops = [self.tokenizer.eos_token] + list(stop_tokens)
+        responses = self._generate_padded(
+            batch=batch,
+            max_new_tokens=budget,
+            stop_tokens=all_stops,
+            returns_logits=False,
+            num_samples=num_samples,
+        )
+        # A generation hit the token budget only if it contains none of the stops (nor padding, which
+        # follows an EOS): batched generation keeps decoding a sequence after its stop string until the
+        # whole batch is done, so the stop then appears in the raw tokens. Needed by the chunked loop
+        # stopping, which must know whether a chunk ended the reasoning (see two_phase_generate).
+        stop_markers = [m for m in [*all_stops, self.tokenizer.pad_token] if m]
+        result: list[list[ThinkingGenSample]] = []
+        for response in responses:
+            samples = []
+            for text, raw_tokens in zip(response.text, response.output_tokens):
+                raw_ids = raw_tokens.tolist() if hasattr(raw_tokens, "tolist") else list(raw_tokens)
+                raw_text = self.tokenizer.decode(raw_ids, skip_special_tokens=False)
+                samples.append(
+                    ThinkingGenSample(
+                        text=text,
+                        token_ids=self.tokenizer.encode(text, add_special_tokens=False),
+                        hit_max_tokens=not any(marker in raw_text for marker in stop_markers),
+                    )
+                )
+            result.append(samples)
+        return result
 
     @cached(SamplingMethod.GENERATIVE)
     def greedy_until(
@@ -1099,7 +1253,7 @@ class TransformersModel(LightevalModel):
                         # 2d on num choices and max len
                         len_choice = gathered_len_choices[i]
                         batch_tokenized_continuations_processed.append(
-                            gathered_continuations[i][:num_choices][:len_choice]
+                            gathered_continuations[i][:num_choices, :len_choice]
                         )
                         # 1d on max len context
                         len_context = gathered_len_context[i]
@@ -1111,6 +1265,10 @@ class TransformersModel(LightevalModel):
                     logits_sum_doc = batch_logits_sums[i]
                     tokenized_contexts_batch = batch_tokenized_contexts_processed[i]
                     tokenized_continuations_batch = batch_tokenized_continuations_processed[i]
+                    # Remove padding (-1) from continuations
+                    tokenized_continuations_batch = [
+                        [t for t in tokens if t != -1] for tokens in tokenized_continuations_batch.tolist()
+                    ]
                     answer = ModelResponse(
                         argmax_logits_eq_gold=[max_equal.cpu().item() for max_equal in max_equals_doc],
                         logprobs=[sum.cpu().item() for sum in logits_sum_doc],

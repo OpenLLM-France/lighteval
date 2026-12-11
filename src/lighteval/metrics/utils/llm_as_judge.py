@@ -23,6 +23,7 @@
 
 import asyncio
 import logging
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -34,7 +35,7 @@ from requests.exceptions import HTTPError
 from tqdm import tqdm
 from tqdm.asyncio import tqdm_asyncio
 
-from lighteval.utils.imports import raise_if_package_not_available
+from lighteval.utils.imports import raise_if_package_not_available, vllm_get_tokenizer
 from lighteval.utils.utils import as_list
 
 
@@ -168,11 +169,19 @@ class JudgeLM:
                 raise_if_package_not_available("vllm")
                 if self.pipe is None:
                     from vllm import LLM, SamplingParams
-                    from vllm.transformers_utils.tokenizer import get_tokenizer
 
                     self.sampling_params = SamplingParams(temperature=0.8, top_p=0.95, max_tokens=self.max_tokens)
-                    self.tokenizer = get_tokenizer(self.model, tokenizer_mode="auto")
-                    self.pipe = LLM(model=self.model, max_model_len=2048, gpu_memory_utilization=0.5, dtype="float16")
+                    self.tokenizer = vllm_get_tokenizer(self.model, tokenizer_mode="auto")
+                    self.pipe = LLM(
+                        model=self.model,
+                        max_model_len=int(os.environ.get("LIGHTEVAL_JUDGE_MAX_MODEL_LEN", 65536)),
+                        gpu_memory_utilization=float(os.environ.get("LIGHTEVAL_JUDGE_GPU_MEM_UTIL", 0.8)),
+                        # LIGHTEVAL_JUDGE_ENFORCE_EAGER=1 disables CUDA graphs for the judge engine.
+                        # Needed on some GPUs (e.g. NVIDIA GB10 / vLLM 0.27), where the judge's cudagraph
+                        # replay hangs on the last batch. Off by default (unchanged elsewhere).
+                        enforce_eager=os.environ.get("LIGHTEVAL_JUDGE_ENFORCE_EAGER", "").lower() in ("1", "true", "yes"),
+                        dtype="float16",
+                    )
                 return self.__call_vllm
 
             case "transformers":
@@ -295,12 +304,20 @@ class JudgeLM:
         return response
 
     def __call_vllm(self, prompt):
-        tokenized = [self.tokenizer.apply_chat_template(p) for p in prompt]
-        output = self.pipe.generate(prompt_token_ids=tokenized, sampling_params=self.sampling_params, use_tqdm=True)
-        outputs = [output.outputs[0].text for output in output]
+        # add_generation_prompt=True opens the assistant turn so the model answers instead of derailing.
+        # Render each chat to a STRING (tokenize=False) and let vLLM tokenize it. Passing token ids is
+        # fragile: apply_chat_template(tokenize=True) may return a BatchEncoding (not a plain list[int])
+        # depending on the tokenizer, and vLLM then chokes ("'>' not supported between str and int").
+        rendered = [self.tokenizer.apply_chat_template(p, add_generation_prompt=True, tokenize=False) for p in prompt]
+        output = self.pipe.generate(
+            rendered,
+            sampling_params=self.sampling_params,
+            use_tqdm=True,
+        )
+        outputs = [out.outputs[0].text for out in output]
         return outputs
 
-    def __call_litellm(self, prompts):
+    def __call_litellm(self, prompts):  # noqa: C901
         import litellm
 
         if self.backend_options.caching:
@@ -324,10 +341,11 @@ class JudgeLM:
                     kwargs = {
                         "model": self.model,
                         "messages": prompt,
-                        "max_tokens": max_new_tokens,
                         "n": 1,
                         "caching": True,
                     }
+                    if max_new_tokens is not None:
+                        kwargs["max_tokens"] = max_new_tokens
 
                     response = litellm.completion(**kwargs)
                     text = response.choices[0].message.content
@@ -412,7 +430,7 @@ class JudgeLM:
                     model=self.model,
                     messages=as_list(prompt),
                     response_format=self.response_format,
-                    max_tokens=4096,
+                    max_tokens=self.max_tokens,
                     temperature=0.0,
                     n=1,
                 )
@@ -425,7 +443,7 @@ class JudgeLM:
                         model=self.model,
                         messages=as_list(prompt),
                         response_format=self.response_format,
-                        max_tokens=512,
+                        max_tokens=self.max_tokens,
                         n=1,
                     )
                     text = response.choices[0].message.content
@@ -438,3 +456,6 @@ class JudgeLM:
                 time.sleep(self.API_RETRY_SLEEP)
 
         raise Exception("Failed to get response from the API")
+
+    def __str__(self) -> str:
+        return f"Model: {self.model}, Judge Backend: {self.backend}, URL: {self.url}"

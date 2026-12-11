@@ -25,6 +25,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, List, Set, Tuple, Union
@@ -61,6 +62,10 @@ class TaskID:
         return int.from_bytes(hashlib.sha256(str(self).encode()).digest(), byteorder="big")
 
 
+# Model config fields (and their default) that are left out of the model hash at their default value.
+HASH_FIELDS_ADDED_LATER = {"mistral_default_system_prompt": True}
+
+
 class SampleCache:
     """Disk-based cache for sample evaluation results using HuggingFace datasets.
     The model hash is a hash of the model config, to make sure we rerun the eval if any parameter changes
@@ -79,7 +84,6 @@ class SampleCache:
 
         Args:
             model_config: Configuration for the model being cached
-            cache_dir: Directory to store cache files
         """
         self.model_config = model_config
         self.model_hash = self.get_model_hash(model_config)
@@ -92,6 +96,8 @@ class SampleCache:
         self.registry = None
 
         self.existing_indices = self._load_cached_indices()
+        # Caching the task_hashes to avoid grabbing the registry all the time
+        self._task_hashes = {}
 
     def _init_registry(self, registry: Registry):
         self.registry = registry
@@ -145,6 +151,11 @@ class SampleCache:
         """
         # Use Pydantic's model_dump instead of asdict for BaseModel
         config_dict = model_config.model_dump()
+        # Options added after caches were created only enter the hash when they differ from their
+        # default, so that adding them does not invalidate the existing caches.
+        for key, default in HASH_FIELDS_ADDED_LATER.items():
+            if config_dict.get(key, default) == default:
+                config_dict.pop(key, None)
         config_str = json.dumps(config_dict, sort_keys=True, default=str)
         return hashlib.sha256(config_str.encode()).hexdigest()[:16]
 
@@ -163,10 +174,19 @@ class SampleCache:
                 "The task registry was not provided to the cache config. We can't test if the current task has the same hash as the saved tasks."
             )
             return "NO_HASH"
-        task_suite, task_name, _ = full_task_name.split("|")
-        task_configs: list[LightevalTaskConfig] = sorted(self.registry.task_to_configs[f"{task_suite}|{task_name}"])
-        config_str = "|".join([task_config.__str__(lite=True) for task_config in task_configs])
-        return hashlib.sha256(config_str.encode()).hexdigest()[:16]
+        if full_task_name not in self._task_hashes:
+            task_suite, task_name, _ = full_task_name.split("|")
+            # Sorted by full name: the configs are not orderable, and a task can be requested with
+            # several numbers of few-shot examples in the same run (e.g. "task|0" and "task|5").
+            task_configs: list[LightevalTaskConfig] = sorted(
+                self.registry.task_to_configs[f"{task_suite}|{task_name}"], key=lambda config: config.full_name
+            )
+            config_str = "|".join([task_config.__str__(lite=True) for task_config in task_configs])
+            # Replace "<function xxx at 0x7fabd0cf8970>" by just "<function xxx>"
+            config_str = re.sub(r"<function (\w+) at 0x[0-9a-fA-F]+>", r"<function \1>", config_str)
+            task_hash = hashlib.sha256(config_str.encode()).hexdigest()[:16]
+            self._task_hashes[full_task_name] = task_hash
+        return self._task_hashes[full_task_name]
 
     def get_cache_path(self, task_id: TaskID) -> Path:
         """Get the file path for a specific task's cache file.
@@ -206,7 +226,6 @@ class SampleCache:
 
         Args:
             sample: Raw sample data from cache, arrives as a dataframe row
-            sample_type: Type of sample being loaded
 
         Returns:
             Union[dict, ModelResponse]: Loaded sample in appropriate format for processing
@@ -353,7 +372,7 @@ def cached(sampling_method: SamplingMethod = None):  # noqa C901
     Decorator to cache method results based on Doc inputs.
 
     Args:
-        cache_type_name: Type of cache ("tokenization" or "predictions")
+        sampling_method: The sampling method used to key the cache (e.g. SamplingMethod.GENERATIVE).
 
     Usage:
         @cached(SamplingMethod.GENERATIVE)
@@ -368,6 +387,12 @@ def cached(sampling_method: SamplingMethod = None):  # noqa C901
         @functools.wraps(func)
         def wrapper(self, docs: Union[Doc, List[Doc]], *args, **kwargs):  # noqa C901
             docs = as_list(docs)
+
+            # Escape hatch: LIGHTEVAL_DISABLE_CACHE bypasses the on-disk sample cache. Needed for
+            # tasks whose docs are huge (e.g. live_code_bench: code + test cases), where the parquet
+            # serialization of the cache overflows the 2 GB limit (ArrowInvalid: offset overflow).
+            if os.environ.get("LIGHTEVAL_DISABLE_CACHE"):
+                return func(self, docs, *args, **kwargs)
 
             # Check if caching is enabled for the model
             if not hasattr(self, "_cache") or self._cache is None:

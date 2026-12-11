@@ -44,7 +44,7 @@ from lighteval.tasks.registry import Registry
 from lighteval.tasks.requests import SamplingMethod
 from lighteval.utils.imports import is_package_available
 from lighteval.utils.parallelism import test_all_gather
-from lighteval.utils.utils import make_results_table, remove_reasoning_tags
+from lighteval.utils.utils import DEFAULT_REASONING_TAG_PAIRS, make_results_table, remove_reasoning_tags
 
 
 if is_package_available("accelerate"):
@@ -91,7 +91,7 @@ class PipelineParameters:
     max_samples: int | None = None
     cot_prompt: str | None = None
     remove_reasoning_tags: bool = True
-    reasoning_tags: str | list[tuple[str, str]] = "[('<think>', '</think>')]"
+    reasoning_tags: str | list[tuple[str, str]] = str(list(DEFAULT_REASONING_TAG_PAIRS))
     load_responses_from_details_date_id: str | None = None
     bootstrap_iters: int = 1000
 
@@ -221,6 +221,8 @@ class Pipeline:
 
         self.sampling_docs = collections.defaultdict(list)
         for _, docs in self.documents_dict.items():
+            if docs is None:
+                continue
             for doc in docs:
                 for sampling in doc.sampling_methods:
                     self.sampling_docs[sampling].append(doc)

@@ -44,6 +44,17 @@ INTEGER_INDICES = list(map(str, list(range(1, 27))))
 # fmt: on
 
 
+def ruler(line, task_name: str = None):
+    query = line["input"]
+    choices = line["outputs"]
+    answer_prefix = line.get("answer_prefix", "")
+    gold_index = list(range(len(choices)))
+    # instruction = "Only answer the question to complete the prompt, without any additional text.\n"
+    query = f"{query} {answer_prefix}"
+
+    return Doc(query=query, instruction=None, choices=choices, gold_index=gold_index, task_name=task_name)
+
+
 def mmmu_pro(line, task_name: Optional[str] = None):
     # fmt: off
     question = line["question"]        # "What is the capital of France?"
@@ -1332,7 +1343,9 @@ def legal_summarization(line, task_name: str = None):
 
 
 def mgsm(line, question_key, answer_key, task_name: str = None):
-    if line["answer"] is not None:
+    # Some MGSM variants (e.g. lightonai/mgsm-rev2) ship only question + answer_number,
+    # with no chain-of-thought "answer" field; fall back to answer_number in that case.
+    if line.get("answer") is not None:
         query = f"{line['question']}\n{answer_key}"
         gold = f" {line['answer'][len(answer_key) + 1 :]}"
     else:
@@ -1800,6 +1813,45 @@ def mmlu_professional_medicine(line, task_name: str = None):
 
 def mmlu_professional_psychology(line, task_name: str = None):
     return mmlu(line, "professional_psychology", task_name)
+
+
+def mmlu_pro(line, task_name: str = None):
+    options = line["options"]
+    choices_str = "\n".join([f"{letter}: {choice}" for letter, choice in zip(LETTER_INDICES, options)])
+    valid_letters = "".join(LETTER_INDICES[: len(options)])
+
+    instruction = (
+        "Answer the following multiple choice question. The last line of your response should be of the following"
+        f" format: 'Answer: $LETTER' (without quotes) where LETTER is one of {valid_letters}."
+        " Think step by step before answering.\n\n"
+    )
+
+    query = instruction + f"{line['question']}\n\n{choices_str}\n\nAnswer:"
+
+    # Use the dataset's worked chain-of-thought as the gold when it is
+    # available (validation split → few-shot pool). Without this, the shown
+    # demonstrations end in a bare letter and teach the model to answer
+    # directly, which MMLU-Pro was designed to penalise (see §5 of
+    # arXiv:2406.01574 and lm-eval-harness's mmlu_pro). Test rows carry an
+    # empty cot_content, so we fall back to the letter and the metric's
+    # extractor works as before.
+    cot = (line.get("cot_content") or "").strip()
+    if cot.startswith("A:"):
+        cot = cot[2:].lstrip()
+    if cot:
+        choices = [cot]
+        gold_index = 0
+    else:
+        choices = LETTER_INDICES[: len(options)]
+        gold_index = line["answer_index"]
+
+    return Doc(
+        task_name=task_name,
+        query=query,
+        choices=choices,
+        gold_index=gold_index,
+        instruction=instruction,
+    )
 
 
 def mmlu_public_relations(line, task_name: str = None):

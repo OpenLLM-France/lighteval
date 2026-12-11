@@ -115,6 +115,7 @@ llm_judge_mixeval_multichoice_flow_judge = SampleLevelMetricGrouping(
     corpus_level_fn={
         "judge_score_flow": np.mean,
     },
+    batched_compute=True,
 )
 
 llm_judge_mixeval_multichoice_gpt_judge = SampleLevelMetricGrouping(
@@ -131,6 +132,7 @@ llm_judge_mixeval_multichoice_gpt_judge = SampleLevelMetricGrouping(
     corpus_level_fn={
         "judge_score_gpt-3.5": np.mean,
     },
+    batched_compute=True,
 )
 
 
@@ -152,6 +154,7 @@ llm_judge_mixeval_freeform_flow_judge = SampleLevelMetricGrouping(
     corpus_level_fn={
         "judge_score_flow": mean_dv_5,
     },
+    batched_compute=True,
 )
 
 llm_judge_mixeval_freeform_gpt_judge = SampleLevelMetricGrouping(
@@ -168,6 +171,7 @@ llm_judge_mixeval_freeform_gpt_judge = SampleLevelMetricGrouping(
     corpus_level_fn={
         "judge_score_gpt-3.5": np.mean,
     },
+    batched_compute=True,
 )
 
 
@@ -177,12 +181,12 @@ mixeval_freeform_easy = LightevalTaskConfig(
     suite=["extended"],
     hf_repo="MixEval/MixEval",
     hf_subset="MixEval",
-    metrics=[llm_judge_mixeval_freeform_flow_judge, llm_judge_mixeval_freeform_gpt_judge],
+    metrics=[llm_judge_mixeval_freeform_flow_judge],  # , llm_judge_mixeval_freeform_gpt_judge],
     hf_avail_splits=["free_form"],
     evaluation_splits=["free_form"],
     few_shots_split=None,
     few_shots_select="random_sampling",
-    generation_size=100,
+    generation_size=1024,
     stop_sequence=[],  # no stop sequence, will use eot token
     version="0.1",
 )
@@ -194,12 +198,12 @@ mixeval_multichoice_easy = LightevalTaskConfig(
     suite=["extended"],
     hf_repo="MixEval/MixEval",
     hf_subset="MixEval",
-    metrics=[llm_judge_mixeval_multichoice_flow_judge, llm_judge_mixeval_multichoice_gpt_judge],
+    metrics=[llm_judge_mixeval_multichoice_flow_judge],  # , llm_judge_mixeval_multichoice_gpt_judge],
     hf_avail_splits=["multiple_choice"],
     evaluation_splits=["multiple_choice"],
     few_shots_split=None,
     few_shots_select="random_sampling",
-    generation_size=100,
+    generation_size=1024,
     stop_sequence=[],  # no stop sequence, will use eot token
     version="0.1",
 )
@@ -210,12 +214,12 @@ mixeval_freeform_hard = LightevalTaskConfig(
     suite=["extended"],
     hf_repo="MixEval/MixEval",
     hf_subset="MixEval_Hard",
-    metrics=[llm_judge_mixeval_freeform_flow_judge, llm_judge_mixeval_freeform_gpt_judge],
+    metrics=[llm_judge_mixeval_freeform_flow_judge],  # , llm_judge_mixeval_freeform_gpt_judge],
     hf_avail_splits=["free_form"],
     evaluation_splits=["free_form"],
     few_shots_split=None,
     few_shots_select="random_sampling",
-    generation_size=100,
+    generation_size=1024,
     stop_sequence=[],  # no stop sequence, will use eot token
     version="0.1",
 )
@@ -227,12 +231,12 @@ mixeval_multichoice_hard = LightevalTaskConfig(
     suite=["extended"],
     hf_repo="MixEval/MixEval",
     hf_subset="MixEval_Hard",
-    metrics=[llm_judge_mixeval_multichoice_flow_judge, llm_judge_mixeval_multichoice_gpt_judge],
+    metrics=[llm_judge_mixeval_multichoice_flow_judge],  # , llm_judge_mixeval_multichoice_gpt_judge],
     hf_avail_splits=["multiple_choice"],
     evaluation_splits=["multiple_choice"],
     few_shots_split=None,
     few_shots_select="random_sampling",
-    generation_size=100,
+    generation_size=1024,
     stop_sequence=[],  # no stop sequence, will use eot token
     version="0.1",
 )
