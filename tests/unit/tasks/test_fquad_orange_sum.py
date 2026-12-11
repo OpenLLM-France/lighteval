@@ -175,7 +175,20 @@ def test_orange_sum_weights_draws(fos):
 
 def test_tasks_are_picklable(fos):
     assert sys.modules["fquad_orange_sum"] is fos
-    assert [task.name for task in fos.TASKS_TABLE] == ["fquad", "orange_sum"]
+    assert [task.name for task in fos.TASKS_TABLE] == ["fquad", "orange_sum", "fquad_val", "orange_sum_val"]
     for task in fos.TASKS_TABLE:
-        assert pickle.loads(pickle.dumps(task.hf_dataset_transform)).keywords == {"task": task.name}
-        assert pickle.loads(pickle.dumps(task.metrics[0].sample_level_fn)).task == task.name
+        split = "val" if task.name.endswith("_val") else "test"
+        assert pickle.loads(pickle.dumps(task.hf_dataset_transform)).keywords == {
+            "task": task.name.removesuffix("_val"),
+            "split": split,
+        }
+        assert pickle.loads(pickle.dumps(task.metrics[0].sample_level_fn)).task == task.name.removesuffix("_val")
+
+
+def test_fquad_val_runs(fos):
+    data = DatasetDict(
+        {"train": _fquad_split(40, "train"), "val": _fquad_split(6, "val"), "test": _fquad_split(12, "test")}
+    )
+    runs = fos.euroeval_iterations(data, "fquad", split="val")["test"]
+    assert all(row_id.startswith("val") for row_id in runs["id"])
+    assert all(sum(c for i, c in zip(runs["iteration"], runs["count"]) if i == it) == 6 for it in range(10))

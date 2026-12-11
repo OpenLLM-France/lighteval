@@ -52,8 +52,9 @@ How to run (as in EuroEval: 4-shot for FQuAD, 1-shot for OrangeSum)::
     lighteval vllm "model_name=..." "community|fquad|4" --custom-tasks community_tasks/fquad_orange_sum.py
     lighteval vllm "model_name=..." "community|orange_sum|1" --custom-tasks community_tasks/fquad_orange_sum.py
 
-The test split is evaluated, as for EuroEval's leaderboard (its entries marked "(val)" were
-evaluated on the validation split instead).
+The test split is evaluated, as for EuroEval's leaderboard; the `_val` tasks (`fquad_val`,
+`orange_sum_val`) evaluate the validation split instead, as for the leaderboard entries marked "(val)"
+(such as Luciole's).
 
 Data: EuroEval's own datasets, at the revisions pinned by EuroEval, which are private on the Hugging
 Face Hub but readable with the token that the `euroeval` package uses. They are not redistributed:
@@ -170,18 +171,20 @@ def extract_few_shot_examples(train: list[dict], iteration: int, task: str) -> l
     return examples
 
 
-def euroeval_iterations(dataset: DatasetDict, task: str) -> DatasetDict:
-    """EuroEval's 10 evaluation runs of the test split, with their few-shot examples.
+def euroeval_iterations(dataset: DatasetDict, task: str, split: str = "test") -> DatasetDict:
+    """EuroEval's 10 evaluation runs of the `split` split ("test" or "val"), with their few-shot examples.
 
-    Reproduces `euroeval.data_loading.load_data` (bootstrap of the train, val and test splits, in
-    this order, with `np.random.default_rng(4242)`, after removing the examples with an empty `text`).
+    Reproduces `euroeval.data_loading.load_data`: the evaluated split replaces the test split, then
+    the train, val and test splits are bootstrapped in this order with `np.random.default_rng(4242)`
+    (after removing the examples with an empty `text`).
     Returns a dataset with a single `test` split, one row per distinct example of each run:
-    `iteration`, `index` (row in the test split), `count` (number of draws), `id`, `text`, `question`,
+    `iteration`, `index` (row in the evaluated split), `count` (number of draws), `id`, `text`, `question`,
     `answers` (FQuAD's gold answers, or OrangeSum's abstract), and `fewshot_*` lists of the same fields.
     """
     splits = {
         name: [dict(row, index=idx) for idx, row in enumerate(dataset[name])] for name in ("train", "val", "test")
     }
+    splits["test"] = splits[split]
     if task == "orange_sum":
         splits = {name: [row for row in rows if len(row["text"]) > 0] for name, rows in splits.items()}
     rng = np.random.default_rng(seed=SEED)
@@ -382,15 +385,15 @@ def _metrics(task: str) -> CorpusLevelMetricGrouping:
     )
 
 
-def _task(task: str) -> LightevalTaskConfig:
+def _task(task: str, split: str = "test") -> LightevalTaskConfig:
     return LightevalTaskConfig(
-        name=task,
+        name=task + ("_val" if split == "val" else ""),
         suite=["community"],
         prompt_function=partial(euroeval_text_prompt, task=task),
         hf_repo=DATASETS[task][0],
         hf_revision=DATASETS[task][1],
         hf_subset="default",
-        hf_dataset_transform=partial(euroeval_iterations, task=task),
+        hf_dataset_transform=partial(euroeval_iterations, task=task, split=split),
         hf_avail_splits=["test"],
         evaluation_splits=["test"],
         few_shots_split=None,
@@ -401,4 +404,4 @@ def _task(task: str) -> LightevalTaskConfig:
     )
 
 
-TASKS_TABLE = [_task(task) for task in DATASETS]
+TASKS_TABLE = [_task(task, split) for split in ("test", "val") for task in DATASETS]

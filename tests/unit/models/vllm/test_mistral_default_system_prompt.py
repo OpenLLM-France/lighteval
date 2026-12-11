@@ -113,3 +113,11 @@ def test_loglikelihood_pairs_accept_a_token_id_context():
     contexts, continuations = LightevalModel.tok_encode_pair(model, [1, 3, 101, 4], [" A", " B"])
     assert contexts == [[1, 3, 101, 4], [1, 3, 101, 4]]
     assert continuations == [[32, 65], [32, 66]]
+
+
+def test_default_system_prompt_can_be_disabled():
+    from lighteval.models.vllm.vllm_model import VLLMModelConfig
+
+    assert VLLMModelConfig(model_name="m").mistral_default_system_prompt is True
+    config = VLLMModelConfig.from_args("model_name=m,mistral_default_system_prompt=False")
+    assert config.mistral_default_system_prompt is False
