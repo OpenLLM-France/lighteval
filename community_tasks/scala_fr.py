@@ -55,8 +55,9 @@ How to run (12-shot, as in EuroEval)::
     lighteval vllm "model_name=..." "community|scala_fr|12" --custom-tasks community_tasks/scala_fr.py
     lighteval vllm "model_name=..." "community|allocine|12" --custom-tasks community_tasks/scala_fr.py
 
-The test split is evaluated, as for EuroEval's leaderboard (its entries marked "(val)" were
-evaluated on the validation split instead).
+The test split is evaluated, as for EuroEval's leaderboard; the `_val` tasks (`scala_fr_val`,
+`allocine_val`) evaluate the validation split instead, as for the leaderboard entries marked "(val)"
+(such as Luciole's).
 
 Data: EuroEval's own datasets, at the revisions pinned by EuroEval, which are private on the Hugging
 Face Hub but readable with the token that the `euroeval` package uses. They are not redistributed:
@@ -238,17 +239,21 @@ def extract_few_shot_examples(
     return examples
 
 
-def euroeval_iterations(dataset: DatasetDict, spec: ClassificationDataset = SCALA_FR) -> DatasetDict:
-    """EuroEval's 10 evaluation runs of the test split, with their few-shot examples.
+def euroeval_iterations(
+    dataset: DatasetDict, spec: ClassificationDataset = SCALA_FR, split: str = "test"
+) -> DatasetDict:
+    """EuroEval's 10 evaluation runs of the `split` split ("test" or "val"), with their few-shot examples.
 
-    Reproduces `euroeval.data_loading.load_data` (bootstrap of the train, val and test splits, in
-    this order, with `np.random.default_rng(4242)`). Returns a dataset with a single `test` split,
-    one row per distinct text of each run: `iteration`, `index` (row in the test split),
+    Reproduces `euroeval.data_loading.load_data`: the evaluated split replaces the test split, then
+    the train, val and test splits are bootstrapped in this order with `np.random.default_rng(4242)`.
+    Returns a dataset with a single `test` split,
+    one row per distinct text of each run: `iteration`, `index` (row in the evaluated split),
     `count` (number of draws), `text`, `label`, `fewshot_texts` and `fewshot_labels`.
     """
     splits = {
         name: [dict(row, index=idx) for idx, row in enumerate(dataset[name])] for name in ("train", "val", "test")
     }
+    splits["test"] = splits[split]
     # EuroEval removes the examples with an empty text (from all splits, before bootstrapping).
     splits = {name: [row for row in rows if len(row["text"]) > 0] for name, rows in splits.items()}
     rng = np.random.default_rng(seed=SEED)
@@ -467,15 +472,19 @@ def _metrics(spec: ClassificationDataset) -> CorpusLevelMetricGrouping:
 scala_fr_metrics = _metrics(SCALA_FR)
 
 
-def _task(name: str, spec: ClassificationDataset) -> LightevalTaskConfig:
+def _task(name: str, spec: ClassificationDataset, split: str = "test") -> LightevalTaskConfig:
+    if split == "test":
+        transform = euroeval_iterations if spec is SCALA_FR else partial(euroeval_iterations, spec=spec)
+    else:
+        transform = partial(euroeval_iterations, spec=spec, split=split)
     return LightevalTaskConfig(
-        name=name,
+        name=name + ("_val" if split == "val" else ""),
         suite=["community"],
         prompt_function=scala_fr_prompt if spec is SCALA_FR else partial(classification_prompt, spec=spec),
         hf_repo=spec.repo,
         hf_revision=spec.revision,
         hf_subset="default",
-        hf_dataset_transform=euroeval_iterations if spec is SCALA_FR else partial(euroeval_iterations, spec=spec),
+        hf_dataset_transform=transform,
         hf_avail_splits=["test"],
         evaluation_splits=["test"],
         few_shots_split=None,
@@ -489,5 +498,7 @@ def _task(name: str, spec: ClassificationDataset) -> LightevalTaskConfig:
 
 scala_fr = _task("scala_fr", SCALA_FR)
 allocine = _task("allocine", ALLOCINE)
+scala_fr_val = _task("scala_fr", SCALA_FR, split="val")
+allocine_val = _task("allocine", ALLOCINE, split="val")
 
-TASKS_TABLE = [scala_fr, allocine]
+TASKS_TABLE = [scala_fr, allocine, scala_fr_val, allocine_val]

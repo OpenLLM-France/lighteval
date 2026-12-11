@@ -50,6 +50,10 @@ How to run (8-shot, as in EuroEval)::
 
     lighteval vllm "model_name=..." "community|eltec|8" --custom-tasks community_tasks/eltec.py
 
+The test split is evaluated, as for EuroEval's leaderboard; `eltec_val` evaluates the validation split
+instead, as for the leaderboard entries marked "(val)" (such as Luciole's). Its runs are derived from
+the `default` configuration when the task is loaded, as the dataset's `iterations` configuration was.
+
 The dataset is private: it needs a Hugging Face token with access to it, or a copy in the cache.
 
 Protocol (EuroEval 18.5.1 named-entity-recognition task, French prompt, as for instruction-tuned
@@ -90,8 +94,13 @@ Differences with EuroEval:
 """
 
 import ast
+import itertools
 import json
+import random
 import re
+
+import numpy as np
+from datasets import Dataset, DatasetDict
 
 from lighteval.metrics.metrics_sample import SampleLevelComputation
 from lighteval.metrics.utils.metric_utils import CorpusLevelMetricGrouping
@@ -101,6 +110,12 @@ from lighteval.tasks.requests import Doc, SamplingMethod
 
 HF_REPO = "OpenLLM-France/ELTeC-NER-fr"
 HF_REVISION = "0affeae3805b170bb683d01f3bbcdf34d60cb88e"
+
+NUM_ITERATIONS = 10
+NUM_FEW_SHOT_EXAMPLES = 8
+SEED = 4242
+# The B- tags of EuroEval's NER task, in the order of its labels.
+B_LABELS = ["b-loc", "b-org", "b-per", "b-misc"]
 
 # Prompt labels of EuroEval's French NER template, in its order (used for the keys of the JSON).
 PROMPT_LABELS = {"per": "personne", "loc": "lieu", "org": "organisation", "misc": "divers"}
@@ -356,4 +371,81 @@ eltec = LightevalTaskConfig(
     version=0,
 )
 
-TASKS_TABLE = [eltec]
+
+def extract_few_shot_examples(train: Dataset, iteration: int) -> list[dict]:
+    """Few-shot examples of a run, as EuroEval's `extract_few_shot_examples` for NER.
+
+    Shuffle the (bootstrapped) train split with seed 4242 + iteration, take one not-yet-used
+    example per entity type in turn, then shuffle the examples with the same seed.
+    """
+    seed = SEED + iteration
+    shuffled_train = train.shuffle(seed=seed)
+    labels = itertools.cycle(B_LABELS)
+    examples: list[dict] = []
+    labels_with_no_samples: set[str] = set()
+    while len(examples) < NUM_FEW_SHOT_EXAMPLES and len(shuffled_train) > 0:
+        if len(labels_with_no_samples) == len(B_LABELS):
+            break
+        label = next(labels)
+        possible = shuffled_train.filter(lambda x: label in [str(tag).lower() for tag in x["labels"]])
+        if len(possible) == 0:
+            labels_with_no_samples.add(label)
+            continue
+        example = possible.select(range(1))[0]
+        examples.append(example)
+        shuffled_train = shuffled_train.filter(lambda x: x["tokens"] != example["tokens"])
+    # EuroEval: random.seed(seed); random.shuffle(examples)
+    random.Random(seed).shuffle(examples)
+    return examples
+
+
+def euroeval_iterations(dataset: DatasetDict, split: str = "val") -> DatasetDict:
+    """EuroEval's 10 evaluation runs of the `split` split, with their few-shot examples.
+
+    Reproduces `euroeval.data_loading.load_data`: the evaluated split replaces the test split, then
+    the train, val and test splits are bootstrapped in this order with `np.random.default_rng(4242)`.
+    Returns a dataset with a single `test` split with the columns of the `iterations` configuration
+    (which holds the runs of the test split).
+    """
+    splits = {"train": dataset["train"], "val": dataset["val"], "test": dataset[split]}
+    rng = np.random.default_rng(SEED)
+    bootstrap = {name: rng.integers(0, len(ds), size=(NUM_ITERATIONS, len(ds))) for name, ds in splits.items()}
+    rows = []
+    for iteration in range(NUM_ITERATIONS):
+        examples = extract_few_shot_examples(splits["train"].select(bootstrap["train"][iteration]), iteration)
+        indices, counts = np.unique(bootstrap["test"][iteration], return_counts=True)
+        for index, count in zip(indices.tolist(), counts.tolist()):
+            row = splits["test"][index]
+            rows.append(
+                {
+                    "iteration": iteration,
+                    "index": index,
+                    "count": count,
+                    "tokens": row["tokens"],
+                    "labels": row["labels"],
+                    "fewshot_tokens": [example["tokens"] for example in examples],
+                    "fewshot_labels": [example["labels"] for example in examples],
+                }
+            )
+    return DatasetDict({"test": Dataset.from_list(rows)})
+
+
+eltec_val = LightevalTaskConfig(
+    name="eltec_val",
+    suite=["community"],
+    prompt_function=eltec_prompt,
+    hf_repo=HF_REPO,
+    hf_revision=HF_REVISION,
+    hf_subset="default",
+    hf_dataset_transform=euroeval_iterations,
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=128,
+    generation_grammar={"type": "json", "value": JSON_SCHEMA},
+    metrics=[eltec_metrics],
+    version=0,
+)
+
+TASKS_TABLE = [eltec, eltec_val]

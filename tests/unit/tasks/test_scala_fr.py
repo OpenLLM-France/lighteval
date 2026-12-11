@@ -212,7 +212,7 @@ def test_mean_over_runs_weights_draws(scala):
 
 def test_task_and_metrics_are_picklable(scala):
     assert sys.modules["scala_fr"] is scala
-    assert [task.name for task in scala.TASKS_TABLE] == ["scala_fr", "allocine"]
+    assert [task.name for task in scala.TASKS_TABLE] == ["scala_fr", "allocine", "scala_fr_val", "allocine_val"]
     assert pickle.loads(pickle.dumps(scala.TASKS_TABLE[0].hf_dataset_transform)) is scala.euroeval_iterations
     assert pickle.loads(pickle.dumps(scala.CORPUS_FUNCTIONS["macro_f1"])).name == "macro_f1"
     allocine = scala.TASKS_TABLE[1]
@@ -261,3 +261,15 @@ def test_allocine_fewshots_alternate_labels(scala):
     runs = scala.euroeval_iterations(DatasetDict({"train": split, "val": split, "test": split}), scala.ALLOCINE)
     labels = runs["test"][0]["fewshot_labels"]
     assert len(labels) == 12 and labels.count("positive") == labels.count("negative") == 6
+
+
+def test_val_runs_evaluate_the_val_split_with_the_same_fewshots(scala):
+    test_runs = scala.euroeval_iterations(SYNTHETIC)["test"]
+    val_runs = scala.euroeval_iterations(SYNTHETIC, split="val")["test"]
+    assert all(text.startswith("val") for text in val_runs["text"])
+    assert all(sum(c for i, c in zip(val_runs["iteration"], val_runs["count"]) if i == it) == 8 for it in range(10))
+    # The train split is bootstrapped first: the few-shot examples do not depend on the evaluated split.
+    fewshots = {row["iteration"]: row["fewshot_texts"] for row in test_runs}
+    assert all(row["fewshot_texts"] == fewshots[row["iteration"]] for row in val_runs)
+    for task in scala.TASKS_TABLE[2:]:
+        assert pickle.loads(pickle.dumps(task.hf_dataset_transform)).keywords["split"] == "val"

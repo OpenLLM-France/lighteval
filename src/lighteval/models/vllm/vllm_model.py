@@ -469,6 +469,11 @@ class VLLMModelConfig(ModelConfig):
         override_chat_template (bool):
             If True, we force the model to use a chat template. If alse, we prevent the model from using
             a chat template. If None, we use the default (true if present in the tokenizer, false otherwise)
+        mistral_default_system_prompt (bool):
+            For Mistral models with a ``tekken.json`` tokenizer (run with vLLM's ``tokenizer_mode="mistral"``),
+            whether to use the default system prompt of the model's HF chat template when no system prompt is
+            given (mistral_common does not add it). Set to False to send no system prompt, as mistral_common
+            (and EuroEval) do. Defaults to True.
         generation_parameters (GenerationParameters, optional, defaults to empty GenerationParameters):
             Configuration parameters that control text generation behavior, including
             temperature, top_p, max_new_tokens, etc.
@@ -532,6 +537,7 @@ class VLLMModelConfig(ModelConfig):
     subfolder: str | None = None
     is_async: bool = False  # Whether to use the async version or sync version of the model
     override_chat_template: bool = None
+    mistral_default_system_prompt: bool = True
 
 
 def _structured_outputs(grammar):
@@ -595,7 +601,7 @@ class VLLMModel(LightevalModel):
             # mistral_common ignores the default system prompt of the HF chat template: use it as the
             # system prompt unless one is given. Set on the config, so it is logged with the results
             # and changes the sample-cache key.
-            if self.use_chat_template and config.system_prompt is None:
+            if self.use_chat_template and config.system_prompt is None and config.mistral_default_system_prompt:
                 default_system_prompt = _mistral_default_system_prompt(
                     config.tokenizer or config.model_name, config.revision
                 )

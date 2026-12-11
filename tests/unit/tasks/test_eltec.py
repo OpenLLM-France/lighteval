@@ -32,6 +32,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from datasets import Dataset, DatasetDict
 
 from lighteval.models.model_output import ModelResponse
 from lighteval.tasks.registry import Registry
@@ -176,3 +177,26 @@ def test_custom_tasks_file_functions_are_picklable(eltec):
     assert pickle.loads(pickle.dumps(eltec.ner_micro_f1)) is eltec.ner_micro_f1
     assert pickle.loads(pickle.dumps(eltec.CORPUS_FUNCTIONS["ner_f1"])).name == "ner_f1"
     assert Registry.create_custom_tasks_module(custom_tasks=str(ELTEC_PATH)) is eltec
+
+
+def _ner_split(n: int, prefix: str) -> Dataset:
+    tags = ["b-loc", "b-org", "b-per", "b-misc", "o"]
+    return Dataset.from_dict(
+        {
+            "tokens": [[f"{prefix}{i}", "mot"] for i in range(n)],
+            "labels": [[tags[i % len(tags)], "o"] for i in range(n)],
+        }
+    )
+
+
+def test_val_runs(eltec):
+    data = DatasetDict({"train": _ner_split(30, "train"), "val": _ner_split(7, "val"), "test": _ner_split(11, "test")})
+    val_runs = eltec.euroeval_iterations(data)["test"]
+    test_runs = eltec.euroeval_iterations(data, split="test")["test"]
+    assert all(tokens[0].startswith("val") for tokens in val_runs["tokens"])
+    assert all(sum(c for i, c in zip(val_runs["iteration"], val_runs["count"]) if i == it) == 7 for it in range(10))
+    fewshots = {row["iteration"]: row["fewshot_tokens"] for row in test_runs}
+    assert all(row["fewshot_tokens"] == fewshots[row["iteration"]] for row in val_runs)
+    assert all(len(row["fewshot_tokens"]) == 8 for row in val_runs)
+    assert [task.name for task in eltec.TASKS_TABLE] == ["eltec", "eltec_val"]
+    assert eltec.TASKS_TABLE[1].hf_subset == "default"
