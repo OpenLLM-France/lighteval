@@ -130,4 +130,15 @@ def test_hellaswag_tasks(ie):
     task = tasks["hellaswag_euroeval_fr_v17_val"]
     assert (task.hf_repo, task.hf_revision) == ie.DATASETS["hellaswag_euroeval_fr"]
     assert tasks["include_euroeval_fr_v18"].hf_repo == "EuroEval/include-fr-mini"
-    assert len(tasks) == 8
+    assert len(tasks) == 10
+
+
+def test_multiloko_tasks_without_val_split(ie):
+    tasks = {task.name: task for task in ie.TASKS_TABLE}
+    assert "multiloko_euroeval_fr_v18" in tasks and "multiloko_euroeval_fr_v18_val" not in tasks
+    split = Dataset.from_dict(
+        {"text": [f"q{i} Choix: a. x b. y c. z d. w" for i in range(20)], "label": list("abcd") * 5}
+    )
+    runs = ie.euroeval_iterations(DatasetDict({"train": split, "test": split}), "v18", "test")["test"]
+    assert sorted(set(runs["iteration"])) == list(range(10))
+    assert all(sum(c for i, c in zip(runs["iteration"], runs["count"]) if i == it) == 20 for it in range(10))

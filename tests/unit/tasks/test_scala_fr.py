@@ -20,7 +20,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
-"""Tests of the ScaLA-fr task (community_tasks/scala_fr.py): EuroEval's runs, prompt, prediction and scores.
+"""Tests of the ScaLA-fr and AlloCiné tasks (community_tasks/scala_fr.py): EuroEval's runs, prompt, prediction and scores.
 
 The expected values come from EuroEval 18.5.1 itself: its `load_data` and `extract_few_shot_examples`
 on the synthetic dataset below, its prompt for the French linguistic-acceptability task, its
@@ -212,6 +212,52 @@ def test_mean_over_runs_weights_draws(scala):
 
 def test_task_and_metrics_are_picklable(scala):
     assert sys.modules["scala_fr"] is scala
-    assert [task.name for task in scala.TASKS_TABLE] == ["scala_fr"]
+    assert [task.name for task in scala.TASKS_TABLE] == ["scala_fr", "allocine"]
     assert pickle.loads(pickle.dumps(scala.TASKS_TABLE[0].hf_dataset_transform)) is scala.euroeval_iterations
     assert pickle.loads(pickle.dumps(scala.CORPUS_FUNCTIONS["macro_f1"])).name == "macro_f1"
+    allocine = scala.TASKS_TABLE[1]
+    assert pickle.loads(pickle.dumps(allocine.hf_dataset_transform)).keywords["spec"] == scala.ALLOCINE
+    assert pickle.loads(pickle.dumps(allocine.metrics[0].sample_level_fn)).spec == scala.ALLOCINE
+
+
+def test_allocine_prompt(scala):
+    row = {
+        "iteration": 0,
+        "index": 1,
+        "count": 1,
+        "text": "Un film magnifique.\nÀ voir !",
+        "label": "positive",
+        "fewshot_texts": ["Ennuyeux."],
+        "fewshot_labels": ["negative"],
+    }
+    doc = scala.classification_prompt(row, "community|allocine", scala.ALLOCINE)
+    assert doc.query == (
+        "Document: Un film magnifique. À voir !\n\nClassez le sentiment dans le document. "
+        'Répondez par {"label": "négatif"} ou {"label": "positif"}, et rien d\'autre.'
+    )
+    assert doc.get_golds() == ['{"label": "positif"}']
+    assert [shot.get_golds()[0] for shot in doc.fewshot_samples] == ['{"label": "négatif"}']
+    assert scala.ALLOCINE.json_schema["properties"]["label"]["enum"] == ["négatif", "positif"]
+
+
+@pytest.mark.parametrize(
+    "generation,expected",
+    [
+        ('{"label": "positif"}', "positive"),
+        ('{"label": "négatif"}', "negative"),
+        ("Positif.", "positive"),
+        ("négatif, clairement", "negative"),
+        ("", "negative"),
+    ],
+)
+def test_allocine_prediction(scala, generation, expected):
+    assert scala.predict_label(generation, scala.ALLOCINE) == expected
+
+
+def test_allocine_fewshots_alternate_labels(scala):
+    split = Dataset.from_dict(
+        {"text": [f"avis{i}" for i in range(30)], "label": ["positive" if i % 3 else "negative" for i in range(30)]}
+    )
+    runs = scala.euroeval_iterations(DatasetDict({"train": split, "val": split, "test": split}), scala.ALLOCINE)
+    labels = runs["test"][0]["fewshot_labels"]
+    assert len(labels) == 12 and labels.count("positive") == labels.count("negative") == 6
