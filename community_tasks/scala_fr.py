@@ -22,64 +22,74 @@
 
 """
 name:
-ScaLA-fr (French grammatical acceptability, EuroEval protocol)
+ScaLA-fr and AlloCiné (French label classification, EuroEval protocol)
 
 dataset:
-EuroEval/scala-fr
+EuroEval/scala-fr, EuroEval/allocine-mini
 
 abstract:
-Linguistic acceptability: the model tells whether a French sentence is grammatically correct.
-EuroEval's ScaLA-fr takes sentences of the Universal Dependencies French-GSD treebank (CC BY-SA 4.0)
+Two EuroEval tasks where the model answers with a label, as JSON.
+ScaLA-fr (linguistic acceptability): the model tells whether a French sentence is grammatically
+correct. EuroEval takes sentences of the Universal Dependencies French-GSD treebank (CC BY-SA 4.0)
 and makes half of them incorrect by deleting a word or swapping two neighbouring words (avoiding
 changes that usually keep the sentence correct, using the part-of-speech tags). Note that the
 sentences are joined from the treebank tokens, so that elisions keep a space ("l' après-midi").
+AlloCiné (sentiment classification): the model tells whether a review of the French movie website
+AlloCiné is positive or negative (EuroEval keeps reviews rated at most 2 or at least 4 out of 5, from
+the dataset of https://github.com/TheophileBlard/french-sentiment-analysis-with-bert), with 1024 train,
+256 val and 2048 test reviews.
 
 languages:
 french
 
 tags:
-linguistic-acceptability, grammar, french
+linguistic-acceptability, grammar, sentiment, french
 
 paper:
 https://euroeval.com/datasets/french/#scala-fr
+https://euroeval.com/datasets/french/#allocine
 
 --------------------------------------------------------------------------------------------------
 How to run (12-shot, as in EuroEval)::
 
     lighteval vllm "model_name=..." "community|scala_fr|12" --custom-tasks community_tasks/scala_fr.py
+    lighteval vllm "model_name=..." "community|allocine|12" --custom-tasks community_tasks/scala_fr.py
 
 The test split is evaluated, as for EuroEval's leaderboard (its entries marked "(val)" were
 evaluated on the validation split instead).
 
-Data: EuroEval's own dataset, at the revision pinned by EuroEval, which is private on the Hugging Face
-Hub but readable with the token that the `euroeval` package uses. It is not redistributed: download
-it once into the Hugging Face cache (e.g. with `datasets.load_dataset(HF_REPO, revision=HF_REVISION,
-token=...)`), then run offline. The evaluation runs are derived from it when the task is loaded
-(`hf_dataset_transform`).
-A private, unchanged copy is kept as `OpenLLM-France/ScaLA-fr` (revision
-`c2a64ff2480ae55a41285be9a203bf35153a342c`), should EuroEval's repository or token become unavailable.
+Data: EuroEval's own datasets, at the revisions pinned by EuroEval, which are private on the Hugging
+Face Hub but readable with the token that the `euroeval` package uses. They are not redistributed:
+download them once into the Hugging Face cache (e.g. with `datasets.load_dataset(repo, revision=revision,
+token=...)`, see `DATASETS`), then run offline. The evaluation runs are derived from them when the
+task is loaded (`hf_dataset_transform`).
+Private, unchanged copies are kept as `OpenLLM-France/ScaLA-fr` (revision
+`c2a64ff2480ae55a41285be9a203bf35153a342c`) and `OpenLLM-France/AlloCine-EuroEval` (revision
+`be4f2979e0e4d89a3fee6785b94a962030f76c78`), should
+EuroEval's repositories or token become unavailable.
 
-Protocol (EuroEval 18.5.1 linguistic-acceptability task, French prompt, as for instruction-tuned
-models):
+Protocol (EuroEval 18.5.1 linguistic-acceptability and sentiment-classification tasks, French prompt,
+as for instruction-tuned models):
   * 10 evaluation runs, as EuroEval's iterations: each run scores a bootstrap resample of the
     test split, with its own 12 few-shot examples drawn from a resample of the train split
-    (alternating correct and incorrect sentences shorter than 512 characters, then shuffled). The
-    resamples reproduce EuroEval's `load_data` and `extract_few_shot_examples` (seed 4242). The
+    (one example of each label in turn, among texts shorter than 512 characters, then shuffled).
+    The resamples reproduce EuroEval's `load_data` and `extract_few_shot_examples` (seed 4242). The
     scores are the mean over the runs, and `<metric>_stderr` the standard error over the runs
     (EuroEval displays 1.96 times this standard error).
-  * Each few-shot example is a user turn (the instruction with the sentence) followed by an assistant
-    turn with the gold answer as JSON, `{"label": "oui"}` (correct) or `{"label": "non"}`
-    (incorrect), as the instruction asks.
+  * Each few-shot example is a user turn (the instruction with the text, newlines replaced by spaces)
+    followed by an assistant turn with the gold answer as JSON, as the instruction asks:
+    `{"label": "oui"}` (correct) or `{"label": "non"}` (incorrect) for ScaLA-fr,
+    `{"label": "négatif"}` or `{"label": "positif"}` for AlloCiné.
   * Generation: at most 50 new tokens, constrained by vLLM's structured outputs to the JSON schema
-    `{"label": "oui" | "non"}`. The generation of reasoning ("thinking") models is not constrained,
-    as in EuroEval; other backends ignore the schema.
+    `{"label": <one of the labels>}`. The generation of reasoning ("thinking") models is not
+    constrained, as in EuroEval; other backends ignore the schema.
   * Prediction: the label of the last JSON object with a string "label" in the answer; otherwise the
     content of a `\\boxed{}`, a candidate label the answer starts with, or the closest candidate by
     EuroEval's weighted edit distance. EuroEval reads the label from the top-20 logprobs at the
     label position when it can; with the constrained generation (and vLLM listing the sampled token
     first) this is the label of the generated JSON, so the generation is parsed directly here.
   * Metrics, per run: `mcc` (Matthews correlation coefficient, EuroEval's main score) and
-    `macro_f1` (F1 averaged over the two labels).
+    `macro_f1` (F1 averaged over the labels).
 
 Differences with EuroEval:
   * Generation parameters come from the lighteval model arguments; EuroEval uses greedy decoding
@@ -95,6 +105,8 @@ import json
 import random
 import re
 from collections import Counter
+from dataclasses import dataclass, field
+from functools import partial
 
 import numpy as np
 from datasets import Dataset, DatasetDict
@@ -105,31 +117,73 @@ from lighteval.tasks.lighteval_task import LightevalTaskConfig
 from lighteval.tasks.requests import Doc, SamplingMethod
 
 
-HF_REPO = "EuroEval/scala-fr"
-HF_REVISION = "5af76237659d708f160a7ef65b459c06b68352fa"
-
 SEED = 4242
 NUM_ITERATIONS = 10
 NUM_FEW_SHOT = 12
-
-# EuroEval's labels (in its order) and their French prompt labels.
-LABELS = ["correct", "incorrect"]
-PROMPT_LABELS = {"correct": "oui", "incorrect": "non"}
 OUTPUT_KEY = "label"
+GENERATION_SIZE = 50
 
-INSTRUCTION_TEMPLATE = (
-    "Phrase: {text}\n\n"
-    "Déterminez si la phrase est grammaticalement correcte ou non. Répondez par {labels_str}, et rien d'autre."
+
+@dataclass(frozen=True)
+class ClassificationDataset:
+    """An EuroEval label-classification dataset: its data, labels and French instruction."""
+
+    repo: str
+    revision: str
+    # EuroEval's labels (in its order) and their French prompt labels.
+    labels: tuple[str, ...]
+    prompt_labels: dict[str, str] = field(hash=False)
+    # The instruction, with the text (`{text}`) and the JSON answers (`{labels_str}`).
+    instruction: str
+
+    @property
+    def labels_str(self) -> str:
+        """The JSON answers, joined as EuroEval's `get_labels_str` ("A ou B")."""
+        return " ou ".join(
+            json.dumps({OUTPUT_KEY: self.prompt_labels[label]}, ensure_ascii=False) for label in self.labels
+        )
+
+    @property
+    def json_schema(self) -> dict:
+        """EuroEval's structured-output schema for label classification."""
+        return {
+            "type": "object",
+            "properties": {
+                OUTPUT_KEY: {"type": "string", "enum": [self.prompt_labels[label] for label in self.labels]}
+            },
+            "required": [OUTPUT_KEY],
+            "additionalProperties": False,
+        }
+
+
+SCALA_FR = ClassificationDataset(
+    repo="EuroEval/scala-fr",
+    revision="5af76237659d708f160a7ef65b459c06b68352fa",
+    labels=("correct", "incorrect"),
+    prompt_labels={"correct": "oui", "incorrect": "non"},
+    instruction=(
+        "Phrase: {text}\n\n"
+        "Déterminez si la phrase est grammaticalement correcte ou non. Répondez par {labels_str}, et rien d'autre."
+    ),
 )
-LABELS_STR = " ou ".join(json.dumps({OUTPUT_KEY: PROMPT_LABELS[label]}, ensure_ascii=False) for label in LABELS)
+ALLOCINE = ClassificationDataset(
+    repo="EuroEval/allocine-mini",
+    revision="f8b3491d397993b09647f836a8ba5ca364854255",
+    labels=("negative", "positive"),
+    prompt_labels={"positive": "positif", "negative": "négatif"},
+    instruction="Document: {text}\n\nClassez le sentiment dans le document. Répondez par {labels_str}, et rien d'autre.",
+)
+# Task name -> dataset.
+DATASETS = {"scala_fr": SCALA_FR, "allocine": ALLOCINE}
 
-# EuroEval's structured-output schema for label classification.
-JSON_SCHEMA = {
-    "type": "object",
-    "properties": {OUTPUT_KEY: {"type": "string", "enum": [PROMPT_LABELS[label] for label in LABELS]}},
-    "required": [OUTPUT_KEY],
-    "additionalProperties": False,
-}
+# ScaLA-fr's values (kept as module constants).
+HF_REPO = SCALA_FR.repo
+HF_REVISION = SCALA_FR.revision
+LABELS = list(SCALA_FR.labels)
+PROMPT_LABELS = SCALA_FR.prompt_labels
+INSTRUCTION_TEMPLATE = SCALA_FR.instruction
+LABELS_STR = SCALA_FR.labels_str
+JSON_SCHEMA = SCALA_FR.json_schema
 
 _JSON_DICT_RE = re.compile(r"\{[^{}]*?\}", flags=re.DOTALL)
 _BOXED_RE = re.compile(r"boxed\{(.*?)\}")
@@ -145,7 +199,12 @@ def _shuffled(rows: list[dict], seed: int) -> list[dict]:
     return [rows[idx] for idx in np.random.default_rng(seed).permutation(len(rows))]
 
 
-def extract_few_shot_examples(train: list[dict], iteration: int, num_few_shots: int = NUM_FEW_SHOT) -> list[dict]:
+def extract_few_shot_examples(
+    train: list[dict],
+    iteration: int,
+    num_few_shots: int = NUM_FEW_SHOT,
+    labels: tuple[str, ...] = SCALA_FR.labels,
+) -> list[dict]:
     """The few-shot examples of an evaluation run, as EuroEval's `extract_few_shot_examples` for classification.
 
     `train` is the run's bootstrap resample of the train split.
@@ -163,9 +222,9 @@ def extract_few_shot_examples(train: list[dict], iteration: int, num_few_shots: 
     label_idx = 0
     labels_with_no_samples: set[str] = set()
     while len(examples) < num_few_shots and pool:
-        if len(labels_with_no_samples) == len(LABELS):
+        if len(labels_with_no_samples) == len(labels):
             raise ValueError("Could not find enough examples of each label for few-shot learning.")
-        label = LABELS[label_idx % len(LABELS)]
+        label = labels[label_idx % len(labels)]
         label_idx += 1
         candidates = [row for row in pool if str(row["label"]).lower() == label.lower()]
         if not candidates:
@@ -179,12 +238,12 @@ def extract_few_shot_examples(train: list[dict], iteration: int, num_few_shots: 
     return examples
 
 
-def euroeval_iterations(dataset: DatasetDict) -> DatasetDict:
+def euroeval_iterations(dataset: DatasetDict, spec: ClassificationDataset = SCALA_FR) -> DatasetDict:
     """EuroEval's 10 evaluation runs of the test split, with their few-shot examples.
 
     Reproduces `euroeval.data_loading.load_data` (bootstrap of the train, val and test splits, in
     this order, with `np.random.default_rng(4242)`). Returns a dataset with a single `test` split,
-    one row per distinct sentence of each run: `iteration`, `index` (row in the test split),
+    one row per distinct text of each run: `iteration`, `index` (row in the test split),
     `count` (number of draws), `text`, `label`, `fewshot_texts` and `fewshot_labels`.
     """
     splits = {
@@ -199,7 +258,7 @@ def euroeval_iterations(dataset: DatasetDict) -> DatasetDict:
     }
     for iteration in range(NUM_ITERATIONS):
         train = [splits["train"][idx] for idx in bootstrap["train"][iteration]]
-        few_shots = extract_few_shot_examples(train, iteration)
+        few_shots = extract_few_shot_examples(train, iteration, labels=spec.labels)
         for position, count in sorted(Counter(bootstrap["test"][iteration].tolist()).items()):
             row = splits["test"][position]
             columns["iteration"].append(iteration)
@@ -217,24 +276,25 @@ def euroeval_iterations(dataset: DatasetDict) -> DatasetDict:
 # --------------------------------------------------------------------------------------------------
 
 
-def json_answer(label: str) -> str:
-    """The gold answer of a sentence (`label`: "correct" or "incorrect") as EuroEval's few-shot JSON."""
-    return json.dumps({OUTPUT_KEY: PROMPT_LABELS[label]}, ensure_ascii=False)
+def json_answer(label: str, spec: ClassificationDataset = SCALA_FR) -> str:
+    """The gold answer of a text (one of EuroEval's labels, e.g. "correct") as EuroEval's few-shot JSON."""
+    return json.dumps({OUTPUT_KEY: spec.prompt_labels[label]}, ensure_ascii=False)
 
 
-def _sentence_doc(text: str, label: str, task_name: str | None) -> Doc:
+def _text_doc(text: str, label: str, task_name: str | None, spec: ClassificationDataset) -> Doc:
     return Doc(
         task_name=task_name,
-        query=INSTRUCTION_TEMPLATE.format(text=text, labels_str=LABELS_STR),
-        choices=[json_answer(label)],
+        # EuroEval replaces the newlines of the text by spaces.
+        query=spec.instruction.format(text=text.replace("\n", " ").strip(), labels_str=spec.labels_str),
+        choices=[json_answer(label, spec)],
         gold_index=0,
         specific={"label": label},
     )
 
 
-def scala_fr_prompt(line: dict, task_name: str | None = None) -> Doc:
-    """A sentence of one evaluation run, with the run's few-shot examples."""
-    doc = _sentence_doc(line["text"], line["label"], task_name)
+def classification_prompt(line: dict, task_name: str | None = None, spec: ClassificationDataset = SCALA_FR) -> Doc:
+    """A text of one evaluation run, with the run's few-shot examples."""
+    doc = _text_doc(line["text"], line["label"], task_name, spec)
     doc.specific.update(
         iteration=line["iteration"],
         index=line["index"],
@@ -242,9 +302,14 @@ def scala_fr_prompt(line: dict, task_name: str | None = None) -> Doc:
         fixed_fewshot_samples=True,
     )
     doc.fewshot_samples = [
-        _sentence_doc(text, label, task_name) for text, label in zip(line["fewshot_texts"], line["fewshot_labels"])
+        _text_doc(text, label, task_name, spec) for text, label in zip(line["fewshot_texts"], line["fewshot_labels"])
     ]
     return doc
+
+
+def scala_fr_prompt(line: dict, task_name: str | None = None) -> Doc:
+    """A ScaLA-fr sentence of one evaluation run, with the run's few-shot examples."""
+    return classification_prompt(line, task_name, SCALA_FR)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -283,9 +348,9 @@ def weighted_edit_distance(source: str, target: str, insertion: int, deletion: i
     return previous[-1]
 
 
-def predict_label(generation: str) -> str:
-    """The predicted label ("correct" or "incorrect"), as EuroEval's `extract_labels_from_generation`."""
-    candidates = [PROMPT_LABELS[label] for label in LABELS]
+def predict_label(generation: str, spec: ClassificationDataset = SCALA_FR) -> str:
+    """The predicted label (one of EuroEval's labels), as EuroEval's `extract_labels_from_generation`."""
+    candidates = [spec.prompt_labels[label] for label in spec.labels]
     prediction = generation
     if (json_label := extract_classification_label(prediction)) is not None:
         prediction = json_label
@@ -303,7 +368,7 @@ def predict_label(generation: str) -> str:
             for candidate in candidates
         }
         best = min(distances, key=lambda candidate: distances[candidate])
-    return next(label for label in LABELS if PROMPT_LABELS[label] == best)
+    return next(label for label in spec.labels if spec.prompt_labels[label] == best)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -341,11 +406,14 @@ def macro_f1(golds: list[str], preds: list[str]) -> float:
 class ScalaPreparator(SampleLevelComputation):
     """Per sample: the gold and predicted labels, with the sample's run and number of draws."""
 
+    def __init__(self, spec: ClassificationDataset = SCALA_FR):
+        self.spec = spec
+
     def compute(self, doc: Doc, model_response, **kwargs) -> dict:
         texts = getattr(model_response, "final_text", None) or getattr(model_response, "text", None) or [""]
         item = {
             "gold": doc.specific["label"],
-            "pred": predict_label(texts[0]),
+            "pred": predict_label(texts[0], self.spec),
             "iteration": doc.specific["iteration"],
             "count": doc.specific["count"],
         }
@@ -355,7 +423,7 @@ class ScalaPreparator(SampleLevelComputation):
 class IterationsScore:
     """Mean and standard error over the evaluation runs of a corpus-level score (as EuroEval's scores).
 
-    Each run's score is computed on its bootstrap resample: every sentence counted as many times as
+    Each run's score is computed on its bootstrap resample: every text counted as many times as
     it was drawn. Returns a dict, so lighteval reports `<name>_stderr` as is, without bootstrapping it.
     """
 
@@ -385,31 +453,41 @@ CORPUS_FUNCTIONS = {
     "macro_f1": IterationsScore("macro_f1", macro_f1),
 }
 
-scala_fr_metrics = CorpusLevelMetricGrouping(
-    metric_name=list(CORPUS_FUNCTIONS),
-    higher_is_better=dict.fromkeys(CORPUS_FUNCTIONS, True),
-    category=SamplingMethod.GENERATIVE,
-    sample_level_fn=ScalaPreparator(),
-    corpus_level_fn=CORPUS_FUNCTIONS,
-)
+
+def _metrics(spec: ClassificationDataset) -> CorpusLevelMetricGrouping:
+    return CorpusLevelMetricGrouping(
+        metric_name=list(CORPUS_FUNCTIONS),
+        higher_is_better=dict.fromkeys(CORPUS_FUNCTIONS, True),
+        category=SamplingMethod.GENERATIVE,
+        sample_level_fn=ScalaPreparator(spec),
+        corpus_level_fn=CORPUS_FUNCTIONS,
+    )
 
 
-scala_fr = LightevalTaskConfig(
-    name="scala_fr",
-    suite=["community"],
-    prompt_function=scala_fr_prompt,
-    hf_repo=HF_REPO,
-    hf_revision=HF_REVISION,
-    hf_subset="default",
-    hf_dataset_transform=euroeval_iterations,
-    hf_avail_splits=["test"],
-    evaluation_splits=["test"],
-    few_shots_split=None,
-    few_shots_select=None,
-    generation_size=50,
-    generation_grammar={"type": "json", "value": JSON_SCHEMA},
-    metrics=[scala_fr_metrics],
-    version=0,
-)
+scala_fr_metrics = _metrics(SCALA_FR)
 
-TASKS_TABLE = [scala_fr]
+
+def _task(name: str, spec: ClassificationDataset) -> LightevalTaskConfig:
+    return LightevalTaskConfig(
+        name=name,
+        suite=["community"],
+        prompt_function=scala_fr_prompt if spec is SCALA_FR else partial(classification_prompt, spec=spec),
+        hf_repo=spec.repo,
+        hf_revision=spec.revision,
+        hf_subset="default",
+        hf_dataset_transform=euroeval_iterations if spec is SCALA_FR else partial(euroeval_iterations, spec=spec),
+        hf_avail_splits=["test"],
+        evaluation_splits=["test"],
+        few_shots_split=None,
+        few_shots_select=None,
+        generation_size=GENERATION_SIZE,
+        generation_grammar={"type": "json", "value": spec.json_schema},
+        metrics=[scala_fr_metrics if spec is SCALA_FR else _metrics(spec)],
+        version=0,
+    )
+
+
+scala_fr = _task("scala_fr", SCALA_FR)
+allocine = _task("allocine", ALLOCINE)
+
+TASKS_TABLE = [scala_fr, allocine]
