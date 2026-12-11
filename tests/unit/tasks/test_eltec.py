@@ -200,3 +200,10 @@ def test_val_runs(eltec):
     assert all(len(row["fewshot_tokens"]) == 8 for row in val_runs)
     assert [task.name for task in eltec.TASKS_TABLE] == ["eltec", "eltec_val"]
     assert eltec.TASKS_TABLE[1].hf_subset == "default"
+
+
+def test_reasoning_models_get_euroeval_answer_budget(eltec):
+    # EuroEval: 8192 new tokens in all for reasoning models; here the reasoning budget is separate.
+    for config in eltec.TASKS_TABLE:
+        assert config.generation_size == 128
+        assert config.thinking_generation_size == 8192 - 5000

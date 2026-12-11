@@ -192,3 +192,10 @@ def test_fquad_val_runs(fos):
     runs = fos.euroeval_iterations(data, "fquad", split="val")["test"]
     assert all(row_id.startswith("val") for row_id in runs["id"])
     assert all(sum(c for i, c in zip(runs["iteration"], runs["count"]) if i == it) == 6 for it in range(10))
+
+
+def test_reasoning_models_get_euroeval_answer_budget(fos):
+    # EuroEval: 8192 new tokens in all for reasoning models; here the reasoning budget is separate.
+    for config in fos.TASKS_TABLE:
+        assert config.generation_size in (32, 256)
+        assert config.thinking_generation_size == 8192 - 5000

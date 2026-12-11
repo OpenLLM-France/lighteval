@@ -45,6 +45,16 @@ from lighteval.utils.utils import ListLike, as_list
 logger = logging.getLogger(__name__)
 
 
+# Config keys added after task hashes were in use, with their default value. They are left out of the
+# task's "lite" string at that value, so that the task hashes (and the sample caches keyed on them) of
+# the tasks that do not set them stay the same.
+ADDED_LATER_DEFAULTS = {"thinking_generation_size": None}
+
+
+def _added_later_at_default(key: str, value) -> bool:
+    return key in ADDED_LATER_DEFAULTS and value == ADDED_LATER_DEFAULTS[key]
+
+
 @dataclass
 class LightevalTaskConfig:
     """Configuration dataclass for a LightevalTask.
@@ -84,6 +94,10 @@ class LightevalTaskConfig:
     Generation Parameters:
         generation_size (int | None, optional): Maximum token length for generated
             text. Defaults to None.
+        thinking_generation_size (int | None, optional): Maximum token length of the answer
+            (after the reasoning) for thinking models, when it should differ from
+            `generation_size` (e.g. EuroEval, which lifts the answer limit of reasoning models).
+            Defaults to None (use `generation_size`).
         generation_grammar (TextGenerationInputGrammarType | None, optional): Grammar
             for structured text generation. Only available for TGI, Inference
             Endpoint and vLLM models (on vLLM, not applied to thinking models).
@@ -133,6 +147,7 @@ class LightevalTaskConfig:
 
     # Generation args
     generation_size: int | None = None
+    thinking_generation_size: int | None = None
     generation_grammar: TextGenerationInputGrammarType | None = None
     stop_sequence: ListLike[str] | None = None
     num_samples: list[int] | None = None
@@ -189,7 +204,7 @@ class LightevalTaskConfig:
         values = []
 
         for k, v in asdict(self).items():
-            if lite and k in to_ignore:
+            if lite and (k in to_ignore or _added_later_at_default(k, v)):
                 continue
             if k == "metrics":
                 for ix, metrics in enumerate(v):
@@ -264,6 +279,7 @@ class LightevalTask:
 
         # generation parameters
         self.generation_size = config.generation_size
+        self.thinking_generation_size = config.thinking_generation_size
         self.generation_grammar = config.generation_grammar
         self.stop_sequence = config.stop_sequence
 
@@ -342,6 +358,7 @@ class LightevalTask:
                 # Transfer task-level generation parameters to the document
                 doc.generation_grammar = self.generation_grammar
                 doc.generation_size = self.generation_size
+                doc.thinking_generation_size = self.thinking_generation_size
                 doc.stop_sequences = self.stop_sequence
 
                 docs.append(doc)
@@ -434,6 +451,7 @@ class LightevalTask:
                 )
             doc.sampling_methods.extend(self.sampling_methods)
             doc.generation_size = self.generation_size
+            doc.thinking_generation_size = self.thinking_generation_size
             doc.use_logits = True
             doc.stop_sequences = self.stop_sequence
             doc.num_samples = max(self.num_samples)

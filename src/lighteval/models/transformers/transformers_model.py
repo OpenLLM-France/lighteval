@@ -57,6 +57,7 @@ from lighteval.models.thinking import (
     ensure_reasoning_tags_decodable,
     resolve_is_thinking_model,
     resolve_reasoning_tags,
+    thinking_answer_budget,
     two_phase_generate,
 )
 from lighteval.models.utils import _get_dtype, _get_model_sha, _simplify_name, uses_chat_template
@@ -786,7 +787,7 @@ class TransformersModel(LightevalModel):
                             inputs=raw_inputs,
                             context=contexts,
                             thinking_budget=thinking_budget,
-                            answer_budget=batch[0].generation_size,
+                            answer_budget=thinking_answer_budget(batch[0], batch[0].generation_size, True),
                             num_samples=num_samples,
                             generate_fn=self._thinking_generate_fn,
                             close_tag_ids=self.tokenizer.encode(self.reasoning_tags[1], add_special_tokens=False),
