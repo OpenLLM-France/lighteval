@@ -213,18 +213,18 @@ def test_mean_over_runs_weights_draws(scala):
 def test_task_and_metrics_are_picklable(scala):
     assert sys.modules["scala_fr"] is scala
     names = [task.name for task in scala.TASKS_TABLE]
-    variants = ["v17_bare", "v18_json", "v18_bare", "v18_json_free", "v18_bare_free"]
+    variants = ["_v17", "_json", "", "_json_free", "_free"]
     assert names == [
-        f"{base}_{variant}{split}"
+        f"{base}{variant}{split}"
         for base in ("scala_fr", "allocine")
         for variant in variants
         for split in ("", "_val")
     ]
     tasks = dict(zip(names, scala.TASKS_TABLE))
-    transform = pickle.loads(pickle.dumps(tasks["scala_fr_v18_json"].hf_dataset_transform))
+    transform = pickle.loads(pickle.dumps(tasks["scala_fr_json"].hf_dataset_transform))
     assert transform.func is scala.euroeval_iterations and transform.keywords["version"] == "v18"
     assert pickle.loads(pickle.dumps(scala.CORPUS_FUNCTIONS["macro_f1"])).name == "macro_f1"
-    allocine = tasks["allocine_v17_bare"]
+    allocine = tasks["allocine_v17"]
     assert pickle.loads(pickle.dumps(allocine.hf_dataset_transform)).keywords["spec"] == scala.ALLOCINE
     preparator = pickle.loads(pickle.dumps(allocine.metrics[0].sample_level_fn))
     assert (preparator.spec, preparator.fmt) == (scala.ALLOCINE, "bare")
@@ -233,13 +233,13 @@ def test_task_and_metrics_are_picklable(scala):
 def test_answer_format_variants(scala):
     """17.6 (bare label, 10 tokens), 18.5.1 (JSON, 50 tokens), and 18.5.1 with the other format or no constraint."""
     tasks = {task.name: task for task in scala.TASKS_TABLE}
-    assert tasks["scala_fr_v17_bare"].generation_size == 10
-    assert tasks["scala_fr_v17_bare"].generation_grammar == {"type": "regex", "value": "(oui|non)"}
-    assert tasks["allocine_v18_bare"].generation_grammar == {"type": "regex", "value": "(négatif|positif)"}
-    assert tasks["allocine_v18_bare"].generation_size == 50
-    assert tasks["scala_fr_v18_json"].generation_grammar == {"type": "json", "value": scala.JSON_SCHEMA}
-    assert tasks["scala_fr_v18_json_free"].generation_grammar is None
-    assert tasks["allocine_v18_bare_free_val"].generation_grammar is None
+    assert tasks["scala_fr_v17"].generation_size == 10
+    assert tasks["scala_fr_v17"].generation_grammar == {"type": "regex", "value": "(oui|non)"}
+    assert tasks["allocine"].generation_grammar == {"type": "regex", "value": "(négatif|positif)"}
+    assert tasks["allocine"].generation_size == 50
+    assert tasks["scala_fr_json"].generation_grammar == {"type": "json", "value": scala.JSON_SCHEMA}
+    assert tasks["scala_fr_json_free"].generation_grammar is None
+    assert tasks["allocine_free_val"].generation_grammar is None
     row = {
         "iteration": 0,
         "index": 1,
@@ -249,7 +249,7 @@ def test_answer_format_variants(scala):
         "fewshot_texts": ["Il pomme mange."],
         "fewshot_labels": ["incorrect"],
     }
-    task = tasks["scala_fr_v17_bare"]
+    task = tasks["scala_fr_v17"]
     doc = task.prompt_function(row, task.name)
     assert doc.query == (
         "Phrase: Il mange une pomme.\n\nDéterminez si la phrase est grammaticalement correcte ou non. "

@@ -22,19 +22,18 @@
 
 """
 name:
-ELTeC (French named-entity recognition, EuroEval protocol)
+ELTeC (French named-entity recognition)
 
 dataset:
 OpenLLM-France/ELTeC-NER-fr
 
 abstract:
 Named-entity recognition on sentences from 100 French novels of the "long" 19th century (French
-ELTeC NER Open Dataset, Brando, Frontini and Galleron, 2022, CC BY-SA 4.0). The dataset is rebuilt
-with EuroEval's creation script (NLTK French sentence and word tokenization, 1024 train / 256 val /
-1024 test sentences) and the task reproduces EuroEval's generative NER protocol for instruction-tuned
-models: the model is asked to return a JSON dictionary with the keys 'personne', 'lieu',
-'organisation' and 'divers', each mapping to the list of entities of that type, exactly as they
-appear in the sentence.
+ELTeC NER Open Dataset, Brando, Frontini and Galleron, 2022, CC BY-SA 4.0), split with NLTK's French
+sentence and word tokenizers into 1024 train / 256 val / 1024 test sentences. The model returns a JSON
+dictionary with the keys 'personne', 'lieu', 'organisation' and 'divers', each mapping to the list of
+entities of that type, exactly as they appear in the sentence.
+Data and protocol of EuroEval (https://euroeval.com/datasets/french/#eltec).
 
 languages:
 french
@@ -42,56 +41,44 @@ french
 tags:
 named-entity-recognition, french, literature
 
-paper:
-https://euroeval.com/datasets/french/#eltec
-
 --------------------------------------------------------------------------------------------------
-How to run (8-shot, as in EuroEval)::
+How to run (8-shot)::
 
     lighteval vllm "model_name=..." "community|eltec|8" --custom-tasks community_tasks/eltec.py
 
-The test split is evaluated, as for EuroEval's leaderboard; `eltec_val` evaluates the validation split
-instead, as for the leaderboard entries marked "(val)" (such as Luciole's). Its runs are derived from
-the `default` configuration when the task is loaded, as the dataset's `iterations` configuration was.
+The test split is evaluated; `eltec_val` evaluates the validation split instead. Its runs are derived
+from the `default` configuration when the task is loaded, as the dataset's `iterations` configuration was.
 
 The dataset is private: it needs a Hugging Face token with access to it, or a copy in the cache.
 
-Protocol (EuroEval 18.5.1 named-entity-recognition task, French prompt, as for instruction-tuned
-models):
-  * 10 evaluation runs, as EuroEval's iterations: each run scores a bootstrap resample of the test
-    split, with its own 8 few-shot examples drawn from a resample of the train split (the dataset's
-    `iterations` configuration holds one row per distinct sentence of each run, with its number of draws
-    and the run's few-shot examples, and was checked against EuroEval's code). The scores are the
-    mean over the runs, and `<metric>_stderr` the standard error over the runs (EuroEval displays
-    1.96 times this standard error).
+Protocol (French prompt, instruction-tuned models):
+  * 10 evaluation runs: each scores a bootstrap resample of the test split, with its own 8 few-shot
+    examples drawn from a resample of the train split (the dataset's `iterations` configuration holds
+    one row per distinct sentence of each run, with its number of draws and the run's few-shot
+    examples). The scores are the mean over the runs, and `<metric>_stderr` the standard error over
+    the runs.
   * Each few-shot example is a user turn (the instruction with the sentence) followed by an assistant
     turn with the gold JSON (all keys present, empty lists included).
-  * Generation: at most 128 new tokens, constrained to EuroEval's JSON schema (the four keys, each a
-    list of at most 5 strings) with vLLM's structured outputs. As in EuroEval, the generation of
-    reasoning ("thinking") models is not constrained; other backends ignore the schema.
-  * Extraction (as EuroEval 17.0 to 18.5.1): the first flat JSON dictionary of the answer is parsed
-    (unknown keys and non-list values are ignored), and each word of an entity is matched as a
-    substring of the sentence tokens (see `extract_labels_from_generation`). EuroEval's main branch
-    switched to exact contiguous matching on 2026-12-08, after its 18.5.1 release; the published
-    leaderboard numbers all use the former.
+  * Generation: at most 128 new tokens, constrained to the JSON schema (the four keys, each a list of
+    at most 5 strings) with vLLM's structured outputs. Reasoning ("thinking") models are not
+    constrained; other backends ignore the schema.
+  * Extraction: the first flat JSON dictionary of the answer is parsed (unknown keys and non-list
+    values are ignored), and each word of an entity is matched as a substring of the sentence tokens
+    (see `extract_labels_from_generation`).
   * Metrics (micro-F1 over entities; `_no_misc`: MISC ('divers') entities removed from both the
-    predictions and the gold; EuroEval lists `micro_f1_no_misc` first):
-      - `micro_f1`, `micro_f1_no_misc`: EuroEval's numbers. EuroEval passes lower-case tags ("b-per",
-        "o") to seqeval, which only recognises upper-case B-/I-/O: entities are then split on changes
-        of type only (two adjacent entities of the same type merge) and runs of "o" count as entities
-        of type "_".
+    predictions and the gold; `micro_f1_no_misc` is the main score):
+      - `micro_f1`, `micro_f1_no_misc`: computed with lower-case tags ("b-per", "o") passed to seqeval,
+        which only recognises upper-case B-/I-/O: entities are then split on changes of type only (two
+        adjacent entities of the same type merge) and runs of "o" count as entities of type "_".
       - `ner_f1`, `ner_f1_no_misc`: the standard entity-level F1 (seqeval on upper-case tags).
 
-Differences with EuroEval:
-  * Generation parameters come from the lighteval model arguments; EuroEval uses greedy decoding
-    unless the model's generation config sets the temperature, top-p, top-k or repetition penalty.
-  * Reasoning models: EuroEval allows 8192 new tokens in all (no 128-token limit on the answer);
-    here the reasoning has its own budget (`thinking_budget`, default 5000) and the answer the rest
-    of the 8192 tokens (3192 with the default reasoning budget).
-  * Base (non-chat) models get EuroEval's instruction prompt as plain text, not its base-model prompt.
-  * The dataset is rebuilt from the source release with the novels processed in sorted order (the
-    original script depends on Python's hash seed); its sentences may differ from EuroEval's private
-    copy.
+Notes:
+  * Generation parameters come from the lighteval model arguments.
+  * Reasoning models: the reasoning has its own budget (`thinking_budget`, default 5000) and the
+    answer the rest of 8192 tokens (3192 with the default reasoning budget).
+  * Base (non-chat) models get the instruction prompt as plain text.
+  * The novels are processed in sorted order (the original dataset script depends on Python's hash
+    seed), so the sentences may differ from other copies of the dataset.
 """
 
 import ast

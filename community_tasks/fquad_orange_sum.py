@@ -22,19 +22,19 @@
 
 """
 name:
-FQuAD and OrangeSum (French reading comprehension and summarization, EuroEval protocol)
+FQuAD and OrangeSum (French reading comprehension and summarization)
 
 dataset:
 EuroEval/fquad-mini, EuroEval/orange-sum-mini
 
 abstract:
-Two EuroEval tasks where the model writes a free-form answer.
-FQuAD (reading comprehension): questions on paragraphs of the French Wikipedia, answered by a span
-of the paragraph (FQuAD 1.1; EuroEval uses 1024 questions of its train split for training, and 256
-and 2048 questions of its validation split for its val and test splits). The model answers in at
-most 3 words.
+Two tasks where the model writes a free-form answer.
+FQuAD (reading comprehension): questions on paragraphs of the French Wikipedia, answered by a span of
+the paragraph (FQuAD 1.1: 1024 questions of its train split for training, 256 and 2048 questions of its
+validation split for the val and test splits). The model answers in at most 3 words.
 OrangeSum (summarization): news articles of Orange Actu with the abstract written by the journalists
-(EuroEval uses 1024 train, 256 val and 1024 test articles); the model writes a summary.
+(1024 train, 256 val and 1024 test articles); the model writes a summary.
+Data and protocol of EuroEval (https://euroeval.com/datasets/french/).
 
 languages:
 french
@@ -42,35 +42,27 @@ french
 tags:
 reading-comprehension, question-answering, summarization, french
 
-paper:
-https://euroeval.com/datasets/french/#fquad
-https://euroeval.com/datasets/french/#orange-sum
-
 --------------------------------------------------------------------------------------------------
-How to run (as in EuroEval: 4-shot for FQuAD, 1-shot for OrangeSum)::
+How to run (4-shot for FQuAD, 1-shot for OrangeSum)::
 
     lighteval vllm "model_name=..." "community|fquad|4" --custom-tasks community_tasks/fquad_orange_sum.py
     lighteval vllm "model_name=..." "community|orange_sum|1" --custom-tasks community_tasks/fquad_orange_sum.py
 
-The test split is evaluated, as for EuroEval's leaderboard; the `_val` tasks (`fquad_val`,
-`orange_sum_val`) evaluate the validation split instead, as for the leaderboard entries marked "(val)"
-(such as Luciole's).
+The test split is evaluated; the `_val` tasks (`fquad_val`, `orange_sum_val`) evaluate the validation
+split instead.
 
-Data: EuroEval's own datasets, at the revisions pinned by EuroEval, which are private on the Hugging
-Face Hub but readable with the token that the `euroeval` package uses. They are not redistributed:
-download them once into the Hugging Face cache (e.g. with `datasets.load_dataset(repo, revision=revision,
-token=...)`, see `DATASETS`), then run offline. The evaluation runs are derived from them when the
-task is loaded (`hf_dataset_transform`).
-Private, unchanged copies are kept as `OpenLLM-France/FQuAD-EuroEval` (revision
+Data: private datasets on the Hugging Face Hub, readable with the token of the `euroeval` package, at
+pinned revisions (see `DATASETS`). They are not redistributed: download them once into the Hugging Face
+cache (e.g. with `datasets.load_dataset(repo, revision=revision, token=...)`), then run offline. The
+evaluation runs are derived from them when the task is loaded (`hf_dataset_transform`).
+Private, unchanged copies: `OpenLLM-France/FQuAD-EuroEval` (revision
 `cd5e78408f9366c6511995be88b2468a5e0b5584`) and `OpenLLM-France/OrangeSum-EuroEval` (revision
-`40bdbf73a73ac27b1680a7e5593c803ea57fea89`), should EuroEval's repositories or token become unavailable.
+`40bdbf73a73ac27b1680a7e5593c803ea57fea89`).
 
-Protocol (EuroEval 18.5.1 reading-comprehension and summarization tasks, French prompt, as for
-instruction-tuned models):
-  * 10 evaluation runs, as EuroEval's iterations: each run scores a bootstrap resample of the test
-    split, with its own few-shot examples drawn from a resample of the train split, as EuroEval's
-    `load_data` and `extract_few_shot_examples` (seed 4242): FQuAD takes 4 examples with distinct
-    paragraphs shorter than 512 characters, OrangeSum 1 example, then they are shuffled.
+Protocol (French prompt, instruction-tuned models):
+  * 10 evaluation runs: each scores a bootstrap resample of the test split, with its own few-shot
+    examples drawn from a resample of the train split (seed 4242): FQuAD takes 4 examples with
+    distinct paragraphs shorter than 512 characters, OrangeSum 1 example, then they are shuffled.
   * Each few-shot example is a user turn (the instruction) followed by an assistant turn with the
     gold answer (FQuAD: the first gold answer; OrangeSum: the journalists' abstract).
     FQuAD: « Texte: {paragraph}\\n\\nRépondez à la question suivante sur le texte ci-dessus en 3 mots
@@ -78,28 +70,21 @@ instruction-tuned models):
     by spaces. OrangeSum: « Document: {article}\\n\\nRédigez un résumé du document ci-dessus. », with
     the runs of newlines of the article reduced to one.
   * Generation: at most 32 new tokens (FQuAD) or 256 (OrangeSum); the answer is stripped.
-  * Metrics, per run, as EuroEval's:
-      - FQuAD: `f1` (token F1 between the answer and the best gold answer, EuroEval's main score)
-        and `em` (exact match), after SQuAD's normalisation (lowercase, no punctuation, no English
-        articles, single spaces), as Hugging Face's `squad_v2` metric. As in that metric, a question
-        drawn several times in a run counts once.
-      - OrangeSum: `chrf3pp` (chrF++ with beta 3, EuroEval's main score) and `chrf4pp` (beta 4),
-        sacrebleu's sentence-level scores averaged over the run's draws.
-    The scores are in [0, 1] (EuroEval displays them multiplied by 100). They are the mean over the
-    runs, and `<metric>_stderr` the standard error over the runs (EuroEval displays 1.96 times this
-    standard error).
+  * Metrics, per run:
+      - FQuAD: `f1` (token F1 between the answer and the best gold answer, the main score) and `em`
+        (exact match), after SQuAD's normalisation (lowercase, no punctuation, no English articles,
+        single spaces), as Hugging Face's `squad_v2` metric. As in that metric, a question drawn
+        several times in a run counts once.
+      - OrangeSum: `chrf3pp` (chrF++ with beta 3, the main score) and `chrf4pp` (beta 4), sacrebleu's
+        sentence-level scores averaged over the run's draws.
+    The scores are in [0, 1], the mean over the runs, and `<metric>_stderr` the standard error over
+    the runs.
 
-Differences with EuroEval:
-  * Generation parameters come from the lighteval model arguments; EuroEval uses greedy decoding
-    unless the model's generation config sets the temperature, top-p, top-k or repetition penalty.
-  * Reasoning models: EuroEval allows 8192 new tokens in all (no 32- or 256-token limit on the
-    answer); here the reasoning has its own budget (`thinking_budget`, default 5000) and the answer
-    the rest of the 8192 tokens (3192 with the default reasoning budget).
-  * Base (non-chat) models get EuroEval's instruction prompt as plain text, not its base-model prompt
-    (which ends the few-shot examples with "Réponse en 3 mots maximum:" or "Résumé:", and stops at a
-    blank line).
-  * EuroEval 17.x scored summaries 0 when their language was not detected as French (this penalty
-    was removed in EuroEval 18); it is not applied here.
+Notes:
+  * Generation parameters come from the lighteval model arguments.
+  * Reasoning models: the reasoning has its own budget (`thinking_budget`, default 5000) and the
+    answer the rest of 8192 tokens (3192 with the default reasoning budget).
+  * Base (non-chat) models get the instruction prompt as plain text.
 """
 
 import collections

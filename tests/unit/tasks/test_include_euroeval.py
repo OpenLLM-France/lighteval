@@ -26,6 +26,7 @@ EuroEval's own code (17.6.0 and 18.5.1) on the real dataset, which is private an
 """
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -57,7 +58,7 @@ def _row(iteration=3, count=2):
 
 
 def test_prompt_v17(ie):
-    doc = ie.include_euroeval_prompt(_row(), "include_euroeval_fr_v17", fmt="bare")
+    doc = ie.include_euroeval_prompt(_row(), "include_euroeval_v17", fmt="bare")
     assert doc.query == (
         "Question: Quelle planète est rouge ? Choix: a. Mercure b. Mars c. Jupiter d. Vénus\n\n"
         "Répondez à la question ci-dessus par 'a', 'b', 'c' ou 'd', et rien d'autre."
@@ -69,7 +70,7 @@ def test_prompt_v17(ie):
 
 
 def test_prompt_v18(ie):
-    doc = ie.include_euroeval_prompt(_row(), "include_euroeval_fr_v18", fmt="json")
+    doc = ie.include_euroeval_prompt(_row(), "include_euroeval_json", fmt="json")
     assert doc.query.endswith(
         'par {"label": "a"}, {"label": "b"}, {"label": "c"} ou {"label": "d"}, et rien d\'autre.'
     )
@@ -110,7 +111,7 @@ def test_iterations_and_scores(ie):
     val_runs = ie.euroeval_iterations(dataset, version="v17", split="val")["test"]
     assert set(val_runs["text"]) <= {row["text"] for row in test[:3]}
 
-    task = next(task for task in ie.TASKS_TABLE if task.name == "include_euroeval_fr_v17")
+    task = next(task for task in ie.TASKS_TABLE if task.name == "include_euroeval_v17")
     metric = task.metrics[0]
     items = []
     for row in runs:
@@ -127,16 +128,16 @@ def test_iterations_and_scores(ie):
 
 def test_hellaswag_tasks(ie):
     tasks = {task.name: task for task in ie.TASKS_TABLE}
-    task = tasks["hellaswag_euroeval_fr_v17_val"]
-    assert (task.hf_repo, task.hf_revision) == ie.DATASETS["hellaswag_euroeval_fr"]
-    assert tasks["include_euroeval_fr_v18"].hf_repo == "EuroEval/include-fr-mini"
+    task = tasks["hellaswag_euroeval_v17_val"]
+    assert (task.hf_repo, task.hf_revision) == ie.DATASETS["hellaswag_euroeval"]
+    assert tasks["include_euroeval_json"].hf_repo == "EuroEval/include-fr-mini"
     # 5 variants, on the test and val splits, for INCLUDE-fr and HellaSwag-fr; on the test split for MultiLoKo-fr.
     assert len(tasks) == 25
 
 
 def test_multiloko_tasks_without_val_split(ie):
     tasks = {task.name: task for task in ie.TASKS_TABLE}
-    assert "multiloko_euroeval_fr_v18_json" in tasks and "multiloko_euroeval_fr_v18_json_val" not in tasks
+    assert "multiloko_json" in tasks and "multiloko_json_val" not in tasks
     split = Dataset.from_dict(
         {"text": [f"q{i} Choix: a. x b. y c. z d. w" for i in range(20)], "label": list("abcd") * 5}
     )
@@ -146,30 +147,31 @@ def test_multiloko_tasks_without_val_split(ie):
 
 
 def test_answer_format_variants(ie):
-    """EuroEval's two protocols keep their INCLUDE-fr names; the other variants name their format."""
+    """The 18.5.1 protocol with a bare answer has the plain name; the other variants name what differs."""
     tasks = {task.name: task for task in ie.TASKS_TABLE}
     expected = {
         # name: (answer budget, constraint type or None)
-        "include_euroeval_fr_v17": (10, "regex"),
-        "include_euroeval_fr_v18": (50, "json"),
-        "include_euroeval_fr_v18_bare": (50, "regex"),
-        "include_euroeval_fr_v18_json_free": (50, None),
-        "include_euroeval_fr_v18_bare_free": (50, None),
-        "multiloko_euroeval_fr_v17_bare": (10, "regex"),
-        "multiloko_euroeval_fr_v18_json": (50, "json"),
-        "hellaswag_euroeval_fr_v18_bare_free_val": (50, None),
+        "include_euroeval_v17": (10, "regex"),
+        "include_euroeval_json": (50, "json"),
+        "include_euroeval": (50, "regex"),
+        "include_euroeval_json_free": (50, None),
+        "include_euroeval_free": (50, None),
+        "multiloko_v17": (10, "regex"),
+        "multiloko_json": (50, "json"),
+        "hellaswag_euroeval_free_val": (50, None),
     }
     for name, (size, grammar) in expected.items():
         task = tasks[name]
         assert task.generation_size == size
         assert (task.generation_grammar or {}).get("type") == grammar
-    assert "multiloko_euroeval_fr_v17" not in tasks
+    pattern = r"(include_euroeval|hellaswag_euroeval|multiloko)(_v17)?(_json)?(_free)?(_val)?"
+    assert all(re.fullmatch(pattern, name) for name in tasks)
     # The bare variants of the 18.5.1 protocol have its few-shot examples, with bare answers.
-    v18_bare = tasks["include_euroeval_fr_v18_bare"]
+    v18_bare = tasks["include_euroeval"]
     doc = v18_bare.prompt_function(_row(), v18_bare.name)
     assert doc.query.endswith("par 'b', 'c' ou 'd', et rien d'autre.") or "'a', 'b', 'c' ou 'd'" in doc.query
     assert doc.get_golds() == ["b"] and doc.fewshot_samples[0].get_golds() == ["a"]
-    json_free = tasks["include_euroeval_fr_v18_json_free"]
+    json_free = tasks["include_euroeval_json_free"]
     assert json_free.prompt_function(_row(), json_free.name).get_golds() == ['{"label": "b"}']
     # A bare answer is not read as JSON.
     assert ie.predict_label('{"label": "c"}', ["a", "b", "c", "d"], "bare") != "c"

@@ -22,22 +22,23 @@
 
 """
 name:
-ScaLA-fr and AlloCiné (French label classification, EuroEval protocol)
+ScaLA-fr and AlloCiné (French label classification)
 
 dataset:
 EuroEval/scala-fr, EuroEval/allocine-mini
 
 abstract:
-Two EuroEval tasks where the model answers with a label, as JSON.
+Two tasks where the model answers with a label.
 ScaLA-fr (linguistic acceptability): the model tells whether a French sentence is grammatically
-correct. EuroEval takes sentences of the Universal Dependencies French-GSD treebank (CC BY-SA 4.0)
-and makes half of them incorrect by deleting a word or swapping two neighbouring words (avoiding
-changes that usually keep the sentence correct, using the part-of-speech tags). Note that the
-sentences are joined from the treebank tokens, so that elisions keep a space ("l' après-midi").
+correct. The sentences come from the Universal Dependencies French-GSD treebank (CC BY-SA 4.0), half of
+them made incorrect by deleting a word or swapping two neighbouring words (avoiding changes that
+usually keep the sentence correct, using the part-of-speech tags). The sentences are joined from the
+treebank tokens, so that elisions keep a space ("l' après-midi").
 AlloCiné (sentiment classification): the model tells whether a review of the French movie website
-AlloCiné is positive or negative (EuroEval keeps reviews rated at most 2 or at least 4 out of 5, from
-the dataset of https://github.com/TheophileBlard/french-sentiment-analysis-with-bert), with 1024 train,
-256 val and 2048 test reviews.
+AlloCiné is positive or negative (reviews rated at most 2 or at least 4 out of 5, from
+https://github.com/TheophileBlard/french-sentiment-analysis-with-bert), with 1024 train, 256 val and
+2048 test reviews.
+Data and protocol of EuroEval (https://euroeval.com/datasets/french/).
 
 languages:
 french
@@ -45,78 +46,49 @@ french
 tags:
 linguistic-acceptability, grammar, sentiment, french
 
-paper:
-https://euroeval.com/datasets/french/#scala-fr
-https://euroeval.com/datasets/french/#allocine
-
 --------------------------------------------------------------------------------------------------
-How to run (12-shot, as in EuroEval)::
+How to run (12-shot)::
 
-    lighteval vllm "model_name=..." "community|scala_fr_v18_json|12" --custom-tasks community_tasks/scala_fr.py
-    lighteval vllm "model_name=..." "community|allocine_v18_json|12" --custom-tasks community_tasks/scala_fr.py
+    lighteval vllm "model_name=..." "community|scala_fr|12" --custom-tasks community_tasks/scala_fr.py
+    lighteval vllm "model_name=..." "community|allocine|12" --custom-tasks community_tasks/scala_fr.py
 
-Tasks, for the two datasets (``scala_fr``, ``allocine``), in five variants: the two versions of
-EuroEval's protocol as they are, and the 18.5.1 protocol with the other answer format or without
-constrained generation (to measure the effect of the answer format). The version (``v17`` or ``v18``)
-sets the few-shot selection and the answer budget; the format (``bare`` or ``json``) the instruction,
-the answers of the few-shot examples and the prediction; ``_free`` drops the constraint of the
-generation. With the ScaLA-fr names:
-  * ``scala_fr_v17_bare``: EuroEval 17.6 (the version of Luciole's leaderboard entries), the answer is
-    a bare label, "oui" or "non", constrained to the labels;
-  * ``scala_fr_v18_json``: EuroEval 18.5.1 (from 18.2), the answer is JSON, {"label": "oui"},
-    constrained to EuroEval's JSON schema;
-  * ``scala_fr_v18_bare``: the 18.5.1 protocol, with a bare label (constrained) as in 17.6;
-  * ``scala_fr_v18_json_free`` and ``scala_fr_v18_bare_free``: the same two formats, generated without
-    constraint (which EuroEval never does for a non-reasoning model).
-The test split is evaluated, as for EuroEval's leaderboard; the `_val` tasks (e.g. `scala_fr_v17_bare_val`)
-evaluate the validation split instead, as for the leaderboard entries marked "(val)" (such as Luciole's).
+Variants (ScaLA-fr names; AlloCiné is named the same way): the protocol version (task `version`
+attribute: 18, or 17 for the earlier one) sets the few-shot selection and the answer budget; the format
+(bare label or JSON) the instruction, the answers of the few-shot examples and the prediction; `_free`
+drops the constraint of the generation.
+  * ``scala_fr``: version 18, bare label, "oui" or "non", constrained to the labels;
+  * ``scala_fr_json``: version 18, JSON answer, {"label": "oui"}, constrained to the JSON schema;
+  * ``scala_fr_v17``: version 17, bare label, constrained;
+  * ``scala_fr_free`` and ``scala_fr_json_free``: version 18 with either format, unconstrained.
+The test split is evaluated; the `_val` tasks (e.g. `scala_fr_json_val`) evaluate the validation split.
 
-Data: EuroEval's own datasets, at the revisions pinned by EuroEval, which are private on the Hugging
-Face Hub but readable with the token that the `euroeval` package uses. They are not redistributed:
-download them once into the Hugging Face cache (e.g. with `datasets.load_dataset(repo, revision=revision,
-token=...)`, see `DATASETS`), then run offline. The evaluation runs are derived from them when the
-task is loaded (`hf_dataset_transform`).
-Private, unchanged copies are kept as `OpenLLM-France/ScaLA-fr` (revision
+Data: private datasets on the Hugging Face Hub, readable with the token of the `euroeval` package, at
+pinned revisions (see `DATASETS`). They are not redistributed: download them once into the Hugging Face
+cache (e.g. with `datasets.load_dataset(repo, revision=revision, token=...)`), then run offline.
+Private, unchanged copies: `OpenLLM-France/ScaLA-fr` (revision
 `c2a64ff2480ae55a41285be9a203bf35153a342c`) and `OpenLLM-France/AlloCine-EuroEval` (revision
-`be4f2979e0e4d89a3fee6785b94a962030f76c78`), should
-EuroEval's repositories or token become unavailable.
+`be4f2979e0e4d89a3fee6785b94a962030f76c78`).
 
-Protocol (EuroEval 18.5.1 and 17.6 linguistic-acceptability and sentiment-classification tasks, French
-prompt, as for instruction-tuned models):
-  * 10 evaluation runs, as EuroEval's iterations: each run scores a bootstrap resample of the
-    test split, with its own 12 few-shot examples drawn from a resample of the train split
-    (one example of each label in turn, then shuffled; among texts shorter than 512 characters in
-    18.5.1, among all of them in 17.6). The resamples reproduce EuroEval's `load_data` and
-    `extract_few_shot_examples` (seed 4242). The scores are the mean over the runs, and
-    `<metric>_stderr` the standard error over the runs (EuroEval displays 1.96 times this standard error).
+Protocol (French prompt, instruction-tuned models):
+  * 10 evaluation runs: each scores a bootstrap resample of the test split, with its own 12 few-shot
+    examples drawn from a resample of the train split (one of each label in turn, then shuffled; among
+    texts shorter than 512 characters in version 18), with seed 4242. The scores are the mean over the
+    runs, and `<metric>_stderr` the standard error over the runs.
   * Each few-shot example is a user turn (the instruction with the text, newlines replaced by spaces)
-    followed by an assistant turn with the gold answer, as the instruction asks: as JSON,
-    `{"label": "oui"}` (correct) or `{"label": "non"}` (incorrect) for ScaLA-fr,
-    `{"label": "négatif"}` or `{"label": "positif"}` for AlloCiné (18.5.1); or bare, `oui`, after
-    « Répondez par 'oui' ou 'non', et rien d'autre. » (17.6).
-  * Generation: at most 10 new tokens (17.6) or 50 (18.5.1, either format), constrained by vLLM's
-    structured outputs to the labels (bare) or to the JSON schema `{"label": <one of the labels>}`
-    (JSON), except in the `_free` variants. The generation of reasoning ("thinking") models is never
-    constrained, as in EuroEval, so for them a `_free` variant is the same as its constrained one;
-    other backends ignore the constraint.
+    followed by an assistant turn with the gold answer, in the format of the instruction.
+  * Generation: at most 50 new tokens (10 in version 17), constrained by vLLM's structured outputs to
+    the labels (bare) or to the JSON schema `{"label": <one of the labels>}`, except in the `_free`
+    variants. Reasoning ("thinking") models are never constrained, so for them a `_free` variant is
+    the same as its constrained one; other backends ignore the constraint.
   * Prediction: the answer (bare), or the label of the last JSON object with a string "label" (JSON);
     then the content of a `\\boxed{}`, a candidate label the answer starts with, or the closest
-    candidate by EuroEval's weighted edit distance. EuroEval reads the label from the top-20 logprobs at the
-    label position when it can; with the constrained generation (and vLLM listing the sampled token
-    first) this is the label of the generated JSON, so the generation is parsed directly here.
-  * Metrics, per run: `mcc` (Matthews correlation coefficient, EuroEval's main score) and
-    `macro_f1` (F1 averaged over the labels).
+    candidate by weighted edit distance.
+  * Metrics, per run: `mcc` (Matthews correlation coefficient, the main score) and `macro_f1`.
 
-Differences with EuroEval:
-  * Generation parameters come from the lighteval model arguments; EuroEval uses greedy decoding
-    unless the model's generation config sets the temperature, top-p, top-k or repetition penalty.
-  * Reasoning models: EuroEval allows 8192 new tokens in all; here the reasoning has its own budget
-    (`thinking_budget`) and the answer 50 tokens (10 in 17.6).
-  * 17.6 variants: the datasets are those of the revisions pinned by 18.5.1, and the label is read from
-    the generated text rather than from the logprobs of its first token (the same label, since the
-    generation is constrained to the labels).
-  * Base (non-chat) models get EuroEval's instruction prompt as plain text, not its base-model prompt
-    (which is scored from the logprobs of a bare label).
+Notes:
+  * Generation parameters come from the lighteval model arguments.
+  * Reasoning models: the reasoning has its own budget (`thinking_budget`).
+  * Base (non-chat) models get the instruction prompt as plain text.
 """
 
 import ast
@@ -528,8 +500,12 @@ def _metrics(spec: ClassificationDataset, fmt: str = "json") -> CorpusLevelMetri
 
 
 def task_name(base: str, version: str, fmt: str, constrained: bool, split: str = "test") -> str:
-    """The name of a task: `<base>_<version>_<format>[_free][_val]`, e.g. `scala_fr_v18_json`."""
-    return f"{base}_{version}_{fmt}" + ("" if constrained else "_free") + ("_val" if split == "val" else "")
+    """The name of a task: `<base>[_v17][_json][_free][_val]`, e.g. `scala_fr` or `scala_fr_json`.
+
+    The 18.5.1 protocol has no version suffix, and the bare format no format suffix.
+    """
+    suffix = ("" if version == "v18" else f"_{version}") + ("_json" if fmt == "json" else "")
+    return base + suffix + ("" if constrained else "_free") + ("_val" if split == "val" else "")
 
 
 def _task(
@@ -550,7 +526,8 @@ def _task(
         generation_size=GENERATION_SIZE[version],
         generation_grammar=spec.grammar(fmt) if constrained else None,
         metrics=[_metrics(spec, fmt)],
-        version=0,
+        # The version of EuroEval's protocol (17.6 or 18.5.1).
+        version=int(version[1:]),
     )
 
 
