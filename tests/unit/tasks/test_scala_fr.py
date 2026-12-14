@@ -212,12 +212,97 @@ def test_mean_over_runs_weights_draws(scala):
 
 def test_task_and_metrics_are_picklable(scala):
     assert sys.modules["scala_fr"] is scala
-    assert [task.name for task in scala.TASKS_TABLE] == ["scala_fr", "allocine", "scala_fr_val", "allocine_val"]
-    assert pickle.loads(pickle.dumps(scala.TASKS_TABLE[0].hf_dataset_transform)) is scala.euroeval_iterations
+    names = [task.name for task in scala.TASKS_TABLE]
+    variants = ["v17_bare", "v18_json", "v18_bare", "v18_json_free", "v18_bare_free"]
+    assert names == [
+        f"{base}_{variant}{split}"
+        for base in ("scala_fr", "allocine")
+        for variant in variants
+        for split in ("", "_val")
+    ]
+    tasks = dict(zip(names, scala.TASKS_TABLE))
+    transform = pickle.loads(pickle.dumps(tasks["scala_fr_v18_json"].hf_dataset_transform))
+    assert transform.func is scala.euroeval_iterations and transform.keywords["version"] == "v18"
     assert pickle.loads(pickle.dumps(scala.CORPUS_FUNCTIONS["macro_f1"])).name == "macro_f1"
-    allocine = scala.TASKS_TABLE[1]
+    allocine = tasks["allocine_v17_bare"]
     assert pickle.loads(pickle.dumps(allocine.hf_dataset_transform)).keywords["spec"] == scala.ALLOCINE
-    assert pickle.loads(pickle.dumps(allocine.metrics[0].sample_level_fn)).spec == scala.ALLOCINE
+    preparator = pickle.loads(pickle.dumps(allocine.metrics[0].sample_level_fn))
+    assert (preparator.spec, preparator.fmt) == (scala.ALLOCINE, "bare")
+
+
+def test_answer_format_variants(scala):
+    """17.6 (bare label, 10 tokens), 18.5.1 (JSON, 50 tokens), and 18.5.1 with the other format or no constraint."""
+    tasks = {task.name: task for task in scala.TASKS_TABLE}
+    assert tasks["scala_fr_v17_bare"].generation_size == 10
+    assert tasks["scala_fr_v17_bare"].generation_grammar == {"type": "regex", "value": "(oui|non)"}
+    assert tasks["allocine_v18_bare"].generation_grammar == {"type": "regex", "value": "(négatif|positif)"}
+    assert tasks["allocine_v18_bare"].generation_size == 50
+    assert tasks["scala_fr_v18_json"].generation_grammar == {"type": "json", "value": scala.JSON_SCHEMA}
+    assert tasks["scala_fr_v18_json_free"].generation_grammar is None
+    assert tasks["allocine_v18_bare_free_val"].generation_grammar is None
+    row = {
+        "iteration": 0,
+        "index": 1,
+        "count": 1,
+        "text": "Il mange une pomme.",
+        "label": "correct",
+        "fewshot_texts": ["Il pomme mange."],
+        "fewshot_labels": ["incorrect"],
+    }
+    task = tasks["scala_fr_v17_bare"]
+    doc = task.prompt_function(row, task.name)
+    assert doc.query == (
+        "Phrase: Il mange une pomme.\n\nDéterminez si la phrase est grammaticalement correcte ou non. "
+        "Répondez par 'oui' ou 'non', et rien d'autre."
+    )
+    assert doc.get_golds() == ["oui"] and doc.fewshot_samples[0].get_golds() == ["non"]
+    # A bare answer is read as such, not as JSON.
+    assert scala.predict_label("non", fmt="bare") == "incorrect"
+    assert scala.predict_label("Oui, elle est correcte.", fmt="bare") == "correct"
+
+
+# EuroEval 17.6 on SYNTHETIC: few-shot examples (first word of their text), drawn among all the train
+# texts, long ones included (from EuroEval 17.6's `extract_few_shot_examples`, run with `datasets`).
+FEWSHOT_V17 = {
+    0: [
+        "train18",
+        "train4",
+        "train36",
+        "train21",
+        "train33",
+        "train6",
+        "train34",
+        "train1",
+        "train30",
+        "train5",
+        "train26",
+        "train28",
+    ],  # fmt: skip
+    7: [
+        "train0",
+        "train12",
+        "train18",
+        "train26",
+        "train15",
+        "train21",
+        "train34",
+        "train10",
+        "train37",
+        "train38",
+        "train39",
+        "train2",
+    ],  # fmt: skip
+}
+
+
+def test_runs_as_euroeval_17_6(scala):
+    runs = scala.euroeval_iterations(SYNTHETIC, version="v17")["test"]
+    v18_runs = scala.euroeval_iterations(SYNTHETIC)["test"]
+    for iteration in (0, 7):
+        rows = [row for row in runs if row["iteration"] == iteration]
+        assert {row["index"]: row["count"] for row in rows} == DRAWS[iteration]  # the same bootstrap as 18.5.1
+        assert [text.split()[0] for text in rows[0]["fewshot_texts"]] == FEWSHOT_V17[iteration]
+    assert runs["text"] == v18_runs["text"]
 
 
 def test_allocine_prompt(scala):
@@ -271,5 +356,6 @@ def test_val_runs_evaluate_the_val_split_with_the_same_fewshots(scala):
     # The train split is bootstrapped first: the few-shot examples do not depend on the evaluated split.
     fewshots = {row["iteration"]: row["fewshot_texts"] for row in test_runs}
     assert all(row["fewshot_texts"] == fewshots[row["iteration"]] for row in val_runs)
-    for task in scala.TASKS_TABLE[2:]:
-        assert pickle.loads(pickle.dumps(task.hf_dataset_transform)).keywords["split"] == "val"
+    for task in scala.TASKS_TABLE:
+        split = "val" if task.name.endswith("_val") else "test"
+        assert pickle.loads(pickle.dumps(task.hf_dataset_transform)).keywords["split"] == split

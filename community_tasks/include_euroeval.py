@@ -54,14 +54,25 @@ How to run (5-shot, as in EuroEval)::
     lighteval vllm "model_name=..." "community|include_euroeval_fr_v17|5" --custom-tasks community_tasks/include_euroeval.py
 
 Tasks, for the three datasets (``include_euroeval_fr``, ``hellaswag_euroeval_fr``, ``multiloko_euroeval_fr``),
-the two versions of EuroEval's protocol and the two evaluated splits (with the INCLUDE-fr names):
-  * ``include_euroeval_fr_v17``: EuroEval 17.6 (the version of Luciole's leaderboard entries), the
-    answer is a bare letter, "a", "b", "c" or "d";
-  * ``include_euroeval_fr_v18``: EuroEval 18.5.1 (from 18.3), the answer is JSON, {"label": "a"};
-  * with ``_val``: the val split (INCLUDE-fr: 64 questions, HellaSwag-fr: 256), which EuroEval
-    evaluates for the leaderboard entries marked "(val)", such as Luciole's; otherwise the test split
-    (INCLUDE-fr: 318 questions, HellaSwag-fr: 2048, MultiLoKo-fr: 234). MultiLoKo-fr has no val split:
-    EuroEval evaluates its test split for all entries, so it has no ``_val`` task.
+in five variants: the two versions of EuroEval's protocol as they are, and the 18.5.1 protocol with the
+other answer format or without constrained generation (to measure the effect of the answer format).
+The version (``v17`` or ``v18``) sets the few-shot selection and the answer budget; the format (``bare``
+or ``json``) the instruction, the answers of the few-shot examples and the prediction; ``_free`` drops
+the constraint of the generation. With the MultiLoKo-fr names:
+  * ``multiloko_euroeval_fr_v17_bare``: EuroEval 17.6 (the version of Luciole's leaderboard entries),
+    the answer is a bare letter, "a", "b", "c" or "d", constrained to the letters;
+  * ``multiloko_euroeval_fr_v18_json``: EuroEval 18.5.1 (from 18.2), the answer is JSON,
+    {"label": "a"}, constrained to EuroEval's JSON schema;
+  * ``multiloko_euroeval_fr_v18_bare``: the 18.5.1 protocol, with a bare letter (constrained) as in 17.6;
+  * ``multiloko_euroeval_fr_v18_json_free`` and ``multiloko_euroeval_fr_v18_bare_free``: the same two
+    formats, generated without constraint (which EuroEval never does for a non-reasoning model).
+INCLUDE-fr and HellaSwag-fr keep their earlier names for EuroEval's two protocols:
+``include_euroeval_fr_v17`` (17.6, bare letter) and ``include_euroeval_fr_v18`` (18.5.1, JSON); their
+other variants are named as above (``include_euroeval_fr_v18_bare``, ...). Each task also exists
+with ``_val``: the val split (INCLUDE-fr: 64 questions, HellaSwag-fr: 256), which EuroEval evaluates
+for the leaderboard entries marked "(val)", such as Luciole's; otherwise the test split (INCLUDE-fr:
+318 questions, HellaSwag-fr: 2048, MultiLoKo-fr: 234). MultiLoKo-fr has no val split: EuroEval
+evaluates its test split for all entries, so it has no ``_val`` task.
 
 Data: EuroEval's own datasets, at the revisions pinned by EuroEval (from 18.4), which are private on the
 Hugging Face Hub but readable with the token that the `euroeval` package uses. It is not
@@ -80,17 +91,18 @@ Protocol (EuroEval knowledge and common-sense tasks, French prompt, as for instr
     times this standard error).
   * The question and its options are written on one line ("... Choix: a. ... b. ..."), followed by
     the instruction « Répondez à la question ci-dessus par 'a', 'b', 'c' ou 'd', et rien d'autre. »
-    (17.6), or with the JSON answers in place of the letters (18.5.1). Each few-shot example is a user
-    turn followed by an assistant turn with the gold answer.
-  * Generation: constrained by vLLM's structured outputs to the letters (17.6, at most 10 new tokens)
-    or to the JSON schema `{"label": "a" | "b" | "c" | "d"}` (18.5.1, at most 50 new tokens). The
-    generation of reasoning ("thinking") models is not constrained, as in EuroEval; other backends
-    ignore the constraint.
-  * Prediction: the generated letter (17.6), or the label of the last JSON object with a string
-    "label" (18.5.1); otherwise the content of a `\\boxed{}`, a candidate label the answer starts
-    with, or the closest candidate by EuroEval's weighted edit distance. EuroEval reads the label from
-    the top-20 logprobs when it can; with the constrained generation (and vLLM listing the sampled
-    token first) this is the generated label.
+    (bare letters, 17.6), or with the JSON answers in place of the letters (18.5.1). Each few-shot
+    example is a user turn followed by an assistant turn with the gold answer, in the same format.
+  * Generation: at most 10 new tokens (17.6) or 50 (18.5.1, either format), constrained by vLLM's
+    structured outputs to the letters (bare) or to the JSON schema `{"label": "a" | "b" | "c" | "d"}`
+    (JSON), except in the `_free` variants. The generation of reasoning ("thinking") models is never
+    constrained, as in EuroEval, so for them a `_free` variant is the same as its constrained one;
+    other backends ignore the constraint.
+  * Prediction: the answer (bare), or the label of the last JSON object with a string "label" (JSON);
+    then the content of a `\\boxed{}`, a candidate label the answer starts with, or the closest
+    candidate by EuroEval's weighted edit distance. EuroEval reads the label from the top-20 logprobs
+    when it can; with the constrained generation (and vLLM listing the sampled token first) this is
+    the generated label.
   * Metrics, per run: `mcc` (Matthews correlation coefficient, EuroEval's main score) and `accuracy`.
 
 Differences with EuroEval:
@@ -137,15 +149,28 @@ NUM_FEW_SHOT = 5
 LABELS = ["a", "b", "c", "d"]
 OUTPUT_KEY = "label"
 VERSIONS = ("v17", "v18")
+# The answer format of each version of EuroEval's protocol: a bare letter (17.6) or JSON (18.5.1).
+VERSION_FORMATS = {"v17": "bare", "v18": "json"}
+# The variants of each dataset: (version, format, constrained). First EuroEval's two protocols as they
+# are, then the 18.5.1 protocol with the other format, and both formats without constraint.
+VARIANTS = (
+    ("v17", "bare", True),
+    ("v18", "json", True),
+    ("v18", "bare", True),
+    ("v18", "json", False),
+    ("v18", "bare", False),
+)
+# Datasets whose tasks of EuroEval's two protocols keep their earlier names (`_v17`, `_v18`).
+LEGACY_NAMES = {"include_euroeval_fr", "hellaswag_euroeval_fr"}
 # At most this many new tokens, per version (EuroEval's `max_generated_tokens`).
 GENERATION_SIZE = {"v17": 10, "v18": 50}
 
 INSTRUCTION_TEMPLATE = "Question: {text}\n\nRépondez à la question ci-dessus par {labels_str}, et rien d'autre."
 
-# EuroEval's structured-output constraints: the letters (17.6), the JSON schema (18.5.1).
+# EuroEval's structured-output constraints, per format: the letters (17.6), the JSON schema (18.5.1).
 GRAMMARS = {
-    "v17": {"type": "regex", "value": "(" + "|".join(LABELS) + ")"},
-    "v18": {
+    "bare": {"type": "regex", "value": "(" + "|".join(LABELS) + ")"},
+    "json": {
         "type": "json",
         "value": {
             "type": "object",
@@ -248,9 +273,9 @@ def euroeval_iterations(dataset: DatasetDict, version: str, split: str) -> Datas
 # --------------------------------------------------------------------------------------------------
 
 
-def answer(label: str, version: str) -> str:
-    """The gold answer of a question: the letter (17.6), or EuroEval's JSON (18.5.1)."""
-    return label if version == "v17" else json.dumps({OUTPUT_KEY: label}, ensure_ascii=False)
+def answer(label: str, fmt: str) -> str:
+    """The gold answer of a question: the bare letter (as in 17.6), or EuroEval's JSON (as in 18.5.1)."""
+    return label if fmt == "bare" else json.dumps({OUTPUT_KEY: label}, ensure_ascii=False)
 
 
 def question_labels(text: str) -> list[str]:
@@ -258,27 +283,27 @@ def question_labels(text: str) -> list[str]:
     return [label for label in LABELS if re.search(rf"\b{label}\. ", text)] or LABELS
 
 
-def labels_str(labels: list[str], version: str) -> str:
-    """`'a', 'b', 'c' ou 'd'` (17.6), or the JSON answers joined the same way (18.5.1)."""
-    forms = [f"'{label}'" if version == "v17" else answer(label, version) for label in labels]
+def labels_str(labels: list[str], fmt: str) -> str:
+    """`'a', 'b', 'c' ou 'd'` (bare), or the JSON answers joined the same way (JSON)."""
+    forms = [f"'{label}'" if fmt == "bare" else answer(label, fmt) for label in labels]
     return forms[0] if len(forms) == 1 else ", ".join(forms[:-1]) + " ou " + forms[-1]
 
 
-def _question_doc(text: str, label: str, version: str, task_name: str | None) -> Doc:
+def _question_doc(text: str, label: str, fmt: str, task_name: str | None) -> Doc:
     text = text.replace("\n", " ").strip()
     labels = question_labels(text)
     return Doc(
         task_name=task_name,
-        query=INSTRUCTION_TEMPLATE.format(text=text, labels_str=labels_str(labels, version)),
-        choices=[answer(label, version)],
+        query=INSTRUCTION_TEMPLATE.format(text=text, labels_str=labels_str(labels, fmt)),
+        choices=[answer(label, fmt)],
         gold_index=0,
         specific={"label": label, "labels": labels},
     )
 
 
-def include_euroeval_prompt(line: dict, task_name: str | None = None, version: str = "v17") -> Doc:
-    """A question of one evaluation run, with the run's few-shot examples."""
-    doc = _question_doc(line["text"], line["label"], version, task_name)
+def include_euroeval_prompt(line: dict, task_name: str | None = None, fmt: str = "bare") -> Doc:
+    """A question of one evaluation run, with the run's few-shot examples, in the answer format `fmt`."""
+    doc = _question_doc(line["text"], line["label"], fmt, task_name)
     doc.specific.update(
         iteration=line["iteration"],
         index=line["index"],
@@ -286,7 +311,7 @@ def include_euroeval_prompt(line: dict, task_name: str | None = None, version: s
         fixed_fewshot_samples=True,
     )
     doc.fewshot_samples = [
-        _question_doc(text, label, version, task_name)
+        _question_doc(text, label, fmt, task_name)
         for text, label in zip(line["fewshot_texts"], line["fewshot_labels"])
     ]
     return doc
@@ -328,10 +353,10 @@ def weighted_edit_distance(source: str, target: str, insertion: int, deletion: i
     return previous[-1]
 
 
-def predict_label(generation: str, candidates: list[str], version: str) -> str:
+def predict_label(generation: str, candidates: list[str], fmt: str) -> str:
     """The predicted label, as EuroEval's `extract_labels_from_generation` (text fallback of the logprobs)."""
     prediction = generation.strip()
-    if version == "v18" and (json_label := extract_json_label(prediction)) is not None:
+    if fmt == "json" and (json_label := extract_json_label(prediction)) is not None:
         prediction = json_label
     if (boxed := _BOXED_RE.search(prediction)) is not None:
         prediction = boxed.group(1)
@@ -375,14 +400,14 @@ def accuracy(golds: list[str], preds: list[str]) -> float:
 class IncludePreparator(SampleLevelComputation):
     """Per sample: the gold and predicted labels, with the sample's run and number of draws."""
 
-    def __init__(self, version: str):
-        self.version = version
+    def __init__(self, fmt: str):
+        self.fmt = fmt
 
     def compute(self, doc: Doc, model_response, **kwargs) -> dict:
         texts = getattr(model_response, "final_text", None) or getattr(model_response, "text", None) or [""]
         item = {
             "gold": doc.specific["label"],
-            "pred": predict_label(texts[0], doc.specific["labels"], self.version),
+            "pred": predict_label(texts[0], doc.specific["labels"], self.fmt),
             "iteration": doc.specific["iteration"],
             "count": doc.specific["count"],
         }
@@ -423,25 +448,34 @@ CORPUS_FUNCTIONS = {
 }
 
 
-def _metrics(version: str) -> CorpusLevelMetricGrouping:
+def _metrics(fmt: str) -> CorpusLevelMetricGrouping:
     return CorpusLevelMetricGrouping(
         metric_name=list(CORPUS_FUNCTIONS),
         higher_is_better=dict.fromkeys(CORPUS_FUNCTIONS, True),
         category=SamplingMethod.GENERATIVE,
-        sample_level_fn=IncludePreparator(version),
+        sample_level_fn=IncludePreparator(fmt),
         corpus_level_fn=CORPUS_FUNCTIONS,
     )
 
 
-def _task(prefix: str, version: str, split: str) -> LightevalTaskConfig:
+def task_name(prefix: str, version: str, fmt: str, constrained: bool, split: str = "test") -> str:
+    """The name of a task: `<prefix>_<version>_<format>[_free][_val]` (`_v17` / `_v18` for `LEGACY_NAMES`)."""
+    if prefix in LEGACY_NAMES and constrained and fmt == VERSION_FORMATS[version]:
+        suffix = version
+    else:
+        suffix = f"{version}_{fmt}" + ("" if constrained else "_free")
+    return f"{prefix}_{suffix}" + ("_val" if split == "val" else "")
+
+
+def _task(prefix: str, version: str, fmt: str, constrained: bool, split: str) -> LightevalTaskConfig:
     def prompt_fn(line: dict, task_name: str | None = None) -> Doc:
-        return include_euroeval_prompt(line, task_name, version=version)
+        return include_euroeval_prompt(line, task_name, fmt=fmt)
 
     def dataset_transform(dataset: DatasetDict) -> DatasetDict:
         return euroeval_iterations(dataset, version=version, split=split)
 
     return LightevalTaskConfig(
-        name=f"{prefix}_{version}" + ("_val" if split == "val" else ""),
+        name=task_name(prefix, version, fmt, constrained, split),
         suite=["community"],
         prompt_function=prompt_fn,
         hf_repo=DATASETS[prefix][0],
@@ -453,16 +487,16 @@ def _task(prefix: str, version: str, split: str) -> LightevalTaskConfig:
         few_shots_split=None,
         few_shots_select=None,
         generation_size=GENERATION_SIZE[version],
-        generation_grammar=GRAMMARS[version],
-        metrics=[_metrics(version)],
+        generation_grammar=GRAMMARS[fmt] if constrained else None,
+        metrics=[_metrics(fmt)],
         version=0,
     )
 
 
 TASKS_TABLE = [
-    _task(prefix, version, split)
+    _task(prefix, version, fmt, constrained, split)
     for prefix in DATASETS
-    for version in VERSIONS
+    for version, fmt, constrained in VARIANTS
     for split in ("test", "val")
     if not (split == "val" and prefix in NO_VAL_SPLIT)
 ]
