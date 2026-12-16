@@ -39,6 +39,21 @@ if TYPE_CHECKING:
     from lighteval.tasks.lighteval_task import LightevalTask
 
 
+def merge_system_into_user(messages: list[dict]) -> list[dict] | None:
+    """Move a leading system message into the first user message, for templates without a system role.
+
+    Returns None when there is nothing to merge (no leading system message, no user message right
+    after it, or non-text contents).
+    """
+    if len(messages) < 2 or messages[0].get("role") != "system" or messages[1].get("role") != "user":
+        return None
+    system, user = messages[0].get("content"), messages[1].get("content")
+    if not isinstance(system, str) or not isinstance(user, str):
+        return None
+    merged_user = {**messages[1], "content": f"{system}\n\n{user}" if system else user}
+    return [merged_user, *messages[2:]]
+
+
 class PromptManager:
     def __init__(
         self,
@@ -53,6 +68,7 @@ class PromptManager:
         self.system_prompt = system_prompt  # System prompt to be used in chat templates
         self.enable_thinking = enable_thinking
         self.chat_template_kwargs = chat_template_kwargs  # extra kwargs forwarded to apply_chat_template
+        self._warned_system_merge = False
 
     def _chat_template_kwargs(self, doc: Doc | None = None) -> dict:
         """Extra kwargs forwarded to ``apply_chat_template`` for ``doc``.
@@ -203,12 +219,30 @@ class PromptManager:
         """
         assert self.tokenizer is not None, "Tokenizer must be set for chat template formatting."
 
-        rendered = self.tokenizer.apply_chat_template(
-            messages,
-            tokenize=False,
-            add_generation_prompt=True,
-            **self._chat_template_kwargs(doc),
-        )
+        from jinja2.exceptions import TemplateError
+
+        try:
+            rendered = self.tokenizer.apply_chat_template(
+                messages,
+                tokenize=False,
+                add_generation_prompt=True,
+                **self._chat_template_kwargs(doc),
+            )
+        except TemplateError as e:
+            merged = merge_system_into_user(messages)
+            if merged is None or "system" not in str(e).lower():
+                raise
+            # Some templates (e.g. gemma-2) refuse the system role: put the system text at the
+            # beginning of the first user message instead.
+            if not self._warned_system_merge:
+                logger.warning(f"The chat template refuses the system role ({e}): it is merged into the user turn.")
+                self._warned_system_merge = True
+            rendered = self.tokenizer.apply_chat_template(
+                merged,
+                tokenize=False,
+                add_generation_prompt=True,
+                **self._chat_template_kwargs(doc),
+            )
         if assistant_prefix is not None:
             rendered = rendered + assistant_prefix
         return rendered

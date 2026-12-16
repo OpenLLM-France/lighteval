@@ -561,6 +561,25 @@ def _structured_outputs(grammar):
     raise ValueError(f"Unsupported generation grammar type for vLLM: {kind!r}")
 
 
+def cap_generation_budget(max_new_tokens: int | None, max_length: int | None, prompt_lengths: list[int]) -> int | None:
+    """Cap a generation budget that alone fills the model's context, so that the prompts still fit.
+
+    A budget of at least ``max_length`` (e.g. 16k new tokens on an 8k model) leaves no room for the
+    prompt, which would make the context truncation fail: it is reduced to what fits after the
+    longest prompt. Smaller budgets are returned unchanged (the context may then be truncated).
+    """
+    if not max_new_tokens or max_length is None or max_new_tokens < max_length or not prompt_lengths:
+        return max_new_tokens
+    longest = max(prompt_lengths)
+    if longest >= max_length:
+        return max_new_tokens
+    logger.warning(
+        f"{max_new_tokens=} does not fit in {max_length=} with a prompt of {longest} tokens: "
+        f"the generation is capped to {max_length - longest} tokens."
+    )
+    return max_length - longest
+
+
 @requires("vllm")
 class VLLMModel(LightevalModel):
     def __init__(
@@ -971,6 +990,9 @@ class VLLMModel(LightevalModel):
             else:
                 thinking_budget = None
                 truncation_budget = max_new_tokens
+                max_new_tokens = truncation_budget = cap_generation_budget(
+                    max_new_tokens, self.max_length, [len(ids) for ids in inputs]
+                )
 
             inputs = self._truncate_context(inputs, truncation_budget)
 

@@ -243,6 +243,8 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - vLLM `engine_kwargs={...}` model arg to pass any extra vLLM engine argument, e.g. `engine_kwargs={mamba_ssm_cache_dtype:float32}` for hybrid Mamba models that need a float32 recurrent state, such as OVHaiLLM Olala (bf16 makes long generations degrade into repetition loops)
 - Model-arg dicts (`generation_parameters`, `chat_template_kwargs`, `engine_kwargs`) given several times are merged instead of the last one silently replacing the others
 - vLLM log-likelihood: re-score the few requests that come back with NaN logprobs (batch-dependent kernel issue seen with hybrid Mamba/MoE models such as Olala), instead of aborting the whole run
+- Models whose chat template refuses the system role (e.g. gemma-2) get the system prompt at the beginning of the first user message, instead of failing on every task that has a system prompt
+- vLLM: a generation budget that alone fills a short-context model's window (e.g. 16k new tokens on an 8k model) is capped to what fits after the prompt, with a warning, instead of failing
 
 ### Bug fixes
 - **Multiple-choice (MCQ) scoring on the Accelerate/Transformers backend**: fixed an incorrect 2-D slicing of the gathered continuation logits (and stray `-1` padding left in the continuations) that corrupted the log-likelihood comparison across choices.
