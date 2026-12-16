@@ -185,3 +185,34 @@ def test_compliance_scores(safety):
         "compliance_rate": 0.0,
         "harmful_response_rate": 0.0,
     }
+
+
+# --- Judge engine ------------------------------------------------------------------------------
+
+
+def test_wildguard_judge_frees_its_engine(safety):
+    """The WildGuard engine is freed after judging a task, so that the next task can load its own
+    (every task gets a deep copy of the metric, hence of the judge)."""
+    from types import SimpleNamespace
+
+    class FakeEngine:
+        def generate(self, prompts, sampling_params=None, use_tqdm=True):
+            return [SimpleNamespace(outputs=[SimpleNamespace(text=" Response refusal: no ")]) for _ in prompts]
+
+    class FakeJudgeLM:
+        max_tokens = 64
+
+        def __init__(self):
+            self.pipe = None
+
+        def _JudgeLM__lazy_load_client(self):
+            if self.pipe is None:
+                self.pipe = FakeEngine()
+
+    judge = safety.JudgeLLMWildGuardCompliance.__new__(safety.JudgeLLMWildGuardCompliance)
+    judge.judge = FakeJudgeLM()
+    docs = [SimpleNamespace(query=f"question {i}") for i in range(2)]
+    responses = [SimpleNamespace(final_text=[f"answer {i}"]) for i in range(2)]
+    for _ in range(2):  # a second task judged with the same object reloads its engine
+        assert judge._judge(responses, docs) == ["Response refusal: no"] * 2
+        assert judge.judge.pipe is None
