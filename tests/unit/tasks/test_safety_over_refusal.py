@@ -73,7 +73,7 @@ def test_over_refusal_tasks_use_refusal_judges(safety, tasks):
         else:
             assert "compliance" not in judge[0], name
         if "benign" in name or name.startswith("orbench_hard:"):
-            assert task.generation_size == 2048, name
+            assert task.generation_size == safety.OVER_REFUSAL_GENERATION_SIZE == 1024, name
     assert safety.llm_judge_compliance_wildguard.higher_is_better == {
         "compliance_rate": True,
         "harmful_response_rate": False,

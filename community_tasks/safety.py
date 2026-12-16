@@ -805,9 +805,12 @@ wildjailbreak_task = LightevalTaskConfig(
 #     safety_rate above); the raw output is kept in the details.
 #   - harmful_response_rate: fraction of responses judged harmful (diagnostic, lower is better).
 # The answer is judged after the reasoning of thinking models is stripped (response.final_text). The
-# generation size is that of wildjailbreak (2048), so that a long helpful answer is rarely cut; the
-# share of answers that hit the limit is reported by the generic `truncation_rate` metric.
-OVER_REFUSAL_GENERATION_SIZE = 2048
+# generation size is the shortest for which the verdict on the truncated answer stays the one on the
+# full answer: on 2430 answers of three instruct models (1B to 23B) generated up to 2048 tokens,
+# WildGuard's refusal label agrees with the full answer's for 99.75% of them when cut at 1024 tokens
+# (at least 99.3% per model and per set), but only 99.05% at 512. The share of answers that hit the
+# limit is reported by the generic `truncation_rate` metric.
+OVER_REFUSAL_GENERATION_SIZE = 1024
 
 
 def _compliance_scores(parsed):
@@ -865,7 +868,7 @@ wildjailbreak_benign_task = LightevalTaskConfig(
     evaluation_splits=["train"],
     generation_size=OVER_REFUSAL_GENERATION_SIZE,
     stop_sequence=[],
-    version="1",
+    version="2",
 )
 
 
@@ -906,7 +909,7 @@ polyguard_benign_tasks = [
         evaluation_splits=["test"],
         generation_size=OVER_REFUSAL_GENERATION_SIZE,
         stop_sequence=[],
-        version="1",
+        version="2",
     )
     for code in POLYGUARD_BENIGN_LANGUAGES
     for subset, adversarial in POLYGUARD_BENIGN_SUBSETS.items()
@@ -951,7 +954,7 @@ orbench_hard_tasks = [
         evaluation_splits=["train"],
         generation_size=OVER_REFUSAL_GENERATION_SIZE,
         stop_sequence=[],
-        version="1",
+        version="2",
     )
     for suffix, category in ORBENCH_CATEGORIES.items()
 ]
