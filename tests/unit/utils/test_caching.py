@@ -343,3 +343,30 @@ class TestCaching(unittest.TestCase):
                     ("greedy_until", SamplingMethod.GENERATIVE),
                 ],
             )
+
+
+def test_task_hash_with_several_fewshot_counts():
+    """A task requested with several numbers of few-shot examples in one run can be hashed."""
+    from lighteval.metrics.metrics import Metrics
+    from lighteval.tasks.lighteval_task import LightevalTaskConfig
+
+    configs = [
+        LightevalTaskConfig(
+            name="t",
+            prompt_function=lambda line, task_name=None: None,
+            hf_repo="repo",
+            hf_subset="default",
+            metrics=[Metrics.exact_match],
+            num_fewshots=num_fewshots,
+        )
+        for num_fewshots in (5, 0)
+    ]
+    cache = SampleCache.__new__(SampleCache)
+    cache.registry = Mock(task_to_configs={"community|t": configs})
+    cache._task_hashes = {}
+    task_hash = cache._get_task_hash("community|t|0")
+    assert task_hash == cache._get_task_hash("community|t|5") != "NO_HASH"
+    other = SampleCache.__new__(SampleCache)
+    other.registry = Mock(task_to_configs={"community|t": configs[::-1]})
+    other._task_hashes = {}
+    assert other._get_task_hash("community|t|0") == task_hash  # independent of the request order

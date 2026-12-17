@@ -98,7 +98,11 @@ nanotron = [
   "tensorboardX"
 ]
 tensorboardX = ["tensorboardX"]
-vllm = ["vllm>=0.10.0,<0.10.2", "ray", "more_itertools"]
+vllm = [
+  "vllm>=0.10.0",  # backend kept compatible from 0.10 through 0.33 (see lighteval/models/vllm/vllm_model.py)
+  "ray",
+  "more_itertools"
+]
 sglang = ["sglang"]
 quality = ["ruff>=v0.11.0","pre-commit"]
 tests = ["pytest>=7.4.0","deepdiff","pip>=25.2"]
@@ -118,6 +122,9 @@ multilingual = [
     "pyvi", # for vietnamese tokenizer
 ]
 math = ["latex2sympy2_extended==1.0.6"]
+# Disabled: unbabel-comet pins numpy<2 (all versions through 2.2.7), which conflicts with the base numpy>=2 pin.
+# To use the COMET metric, install unbabel-comet manually
+# translation = ["unbabel-comet>=2.2.0"]
 wandb = ["wandb"]
 trackio = ["trackio"]
 
