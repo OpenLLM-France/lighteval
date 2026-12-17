@@ -108,7 +108,7 @@ judge's ``refused`` flag on the answerable rows (refused: false positive).
 Precision is the share of judged refusals that fall on unanswerable rows, and
 the F1 is computed on the corpus, 2·TP / (2·TP + FP + FN); rows whose verdict
 could not be read are left out. Both need the two judges, so they exist only
-with ``LUCIOLE_RAG_USE_JUDGE=1``.
+on the tasks run with the judge (see Judge).
 
 Citation metrics
 ----------------
@@ -180,9 +180,9 @@ Read from the environment when the module is imported, except the row count:
 - ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset from this repo
   or directory (the builder's ``--output``), unpinned, instead of the
   published build.
-- ``LUCIOLE_RAG_USE_JUDGE`` (default 0) and the judge variables: see Judge.
-  The ``<subset>_generic`` variants have no refusal metric without it, and
-  warn so.
+- ``LUCIOLE_RAG_USE_JUDGE`` (default unset: judge on the ``_generic``
+  variants only) and the judge variables: see Judge. The ``<subset>_generic``
+  variants have no refusal metric without the judge, and warn so.
 - Row count: lighteval's ``--max-samples N``. lighteval shuffles the rows
   with seed 42 and keeps the first N, so a given N always picks the same rows.
 
@@ -211,15 +211,18 @@ Baselines move with that share: a model that always refuses gets a
 ``2s / (1 + s)`` for a share ``s``: 0.67 on ``openrag_bench``, 0.65 on
 ``hotpot_native_french``, 0.58 on ``hotpotqa`` and 0.47 on ``tatqa``.
 
-The Luciole post-training evaluations on Jean Zay (Luciole-Training
-``auto_eval.py``, ``rag3`` task file) run with ``--max-samples 1000`` and set
-none of these variables: defaults throughout, judge off.
-
 Judge
 -----
-LLM-as-judge factual and refusal evaluation, opt-in via
-``LUCIOLE_RAG_USE_JUDGE=1``. Backend is set by ``LUCIOLE_RAG_JUDGE_BACKEND``
-(default ``litellm``); for a custom OpenAI-compatible endpoint set
+LLM-as-judge factual and refusal evaluation. By default it runs on the
+``<subset>_generic`` variants, which measure refusals with it only, and not
+on the strict ones, which have the pattern-based ``refusal_format_*``
+metrics: ``LUCIOLE_RAG_USE_JUDGE=1`` runs it on both, ``0`` on neither. The
+default judge is
+``Qwen/Qwen3-32B`` with thinking disabled, loaded in-process by the ``vllm``
+backend, so that every launch gives the same scores without settings: the
+model (``LLM_MODEL``), the backend (``LUCIOLE_RAG_JUDGE_BACKEND``) and the
+thinking mode (``LUCIOLE_RAG_JUDGE_ENABLE_THINKING``) can be changed. For a
+remote OpenAI-compatible endpoint set ``LUCIOLE_RAG_JUDGE_BACKEND=litellm``,
 ``LLM_API_URL``, ``OPENAI_API_KEY`` and ``LLM_MODEL`` (with the ``openai/``
 prefix). A remote judge that reasons before its JSON verdict needs a larger
 output budget than the defaults (512 tokens for the factual judge, 256 for the
@@ -232,17 +235,18 @@ When the judge's chat template opens the reasoning block in the prompt
 be told from a verdict. The local backends put the tag back.
 
 Compute nodes without outbound network (Jean Zay) need the local ``vllm``
-backend: set ``LUCIOLE_RAG_JUDGE_BACKEND=vllm`` and point ``LLM_MODEL`` at
-judge weights on disk (or a cached repo id with ``HF_HUB_OFFLINE=1``), leaving
-``LLM_API_URL`` unset. The judge loads after generation, once lighteval has
+backend, the default: the judge weights must be in the Hugging Face cache
+(``HF_HUB_OFFLINE=1``), or ``LLM_MODEL`` must point at them on disk. The
+judge's context (``LIGHTEVAL_JUDGE_MAX_MODEL_LEN``) must hold the longest
+judge prompt, about 15K tokens on these subsets. The judge loads after generation, once lighteval has
 released the evaluated model, so it can take most of the GPU
 (``LIGHTEVAL_JUDGE_GPU_MEM_UTIL``, e.g. 0.9). Both judges and every subset of
 the run share one engine, so the model loads once. Verdicts are sampled as the
 judge model's ``generation_config`` recommends, with a fixed seed, in the
 checkpoint's dtype; a judge with no recommendation, or with thinking disabled,
-decodes greedily. A reasoning judge thinks unless
-``LUCIOLE_RAG_JUDGE_ENABLE_THINKING=0`` (vllm only; the transformers judge keeps
-its template's default): its trace is stripped before the verdict is read, and
+decodes greedily. With ``LUCIOLE_RAG_JUDGE_ENABLE_THINKING=1`` (vllm only;
+the transformers judge keeps its template's default) a reasoning judge thinks:
+its trace is stripped before the verdict is read, and
 a trace cut by the budget counts as unreadable. ``LIGHTEVAL_JUDGE_VLLM_KWARGS`` passes further engine arguments,
 e.g. ``{"quantization": "fp8"}`` to halve the memory of bf16 weights.
 
@@ -1227,7 +1231,7 @@ def parse_factual_judge_response(text: str) -> dict | None:
     return None
 
 
-_DEFAULT_JUDGE_MODEL = os.getenv("LLM_MODEL", "openai/Mistral-Small-3.1-24B-Instruct-2503")
+_DEFAULT_JUDGE_MODEL = os.getenv("LLM_MODEL", "Qwen/Qwen3-32B")
 _DEFAULT_JUDGE_URL = os.getenv("LLM_API_URL")
 # Max concurrent judge requests to the endpoint (litellm ThreadPoolExecutor size).
 # lighteval's default is 10; we cap lower to be gentle on the Lucie endpoint.
@@ -1238,11 +1242,10 @@ _JUDGE_BACKEND_OPTIONS = {"concurrent_requests": _JUDGE_CONCURRENCY}
 # that reasons before its JSON needs several thousand tokens.
 _JUDGE_MAX_TOKENS = int(os.getenv("LUCIOLE_RAG_JUDGE_MAX_TOKENS") or 0) or None
 
-# "litellm" (default), "openai" and "tgi" call a remote endpoint. Where the
-# compute nodes have no outbound network, use "vllm" or "transformers": they
-# load the judge in-process, so point LLM_MODEL at local weights (or a cached
-# repo id with HF_HUB_OFFLINE=1) and leave LLM_API_URL unset.
-_DEFAULT_JUDGE_BACKEND = os.getenv("LUCIOLE_RAG_JUDGE_BACKEND", "litellm").strip().lower()
+# "vllm" (default) and "transformers" load the judge in-process, for compute
+# nodes without outbound network: LLM_MODEL is then local weights or a cached
+# repo id. "litellm", "openai" and "tgi" call a remote endpoint.
+_DEFAULT_JUDGE_BACKEND = os.getenv("LUCIOLE_RAG_JUDGE_BACKEND", "vllm").strip().lower()
 _LOCAL_JUDGE_BACKENDS = ("vllm", "transformers")
 
 # vllm judge: one engine shared by both judges and every subset (the model is
@@ -1250,9 +1253,9 @@ _LOCAL_JUDGE_BACKENDS = ("vllm", "transformers")
 # (reasoning models loop under greedy decoding) with a fixed seed so verdicts
 # repeat across runs, and the checkpoint's dtype. A judge that does not reason
 # (no recommendation, or thinking disabled) decodes greedily.
-# LUCIOLE_RAG_JUDGE_ENABLE_THINKING (0/1) overrides the chat template's thinking
-# default; unset keeps it.
-_ENABLE_THINKING = os.getenv("LUCIOLE_RAG_JUDGE_ENABLE_THINKING", "").strip().lower()
+# LUCIOLE_RAG_JUDGE_ENABLE_THINKING: 0 (default) or 1; empty keeps the chat
+# template's default.
+_ENABLE_THINKING = os.getenv("LUCIOLE_RAG_JUDGE_ENABLE_THINKING", "0").strip().lower()
 _THINKING_DISABLED = _ENABLE_THINKING in ("0", "false", "no", "off")
 _VLLM_JUDGE_OPTIONS = {
     "temperature": 0.0 if _THINKING_DISABLED else None,
@@ -1614,11 +1617,18 @@ DATASET_EVAL_SPLITS = {
 # when a task declares one, and Luciole_RAG_bench has none.
 DATASET_AVAIL_SPLITS = {subset: [split] for subset, split in DATASET_EVAL_SPLITS.items()}
 
-# LLM-as-judge factual scoring is opt-in (adds one API call per answerable
-# sample). Enable with LUCIOLE_RAG_USE_JUDGE=1.
-_USE_JUDGE = os.getenv("LUCIOLE_RAG_USE_JUDGE", "0").strip().lower() in ("1", "true", "yes", "on")
-_JUDGE_METRICS = [luciole_rag_factual_judge, luciole_rag_refusal_judge] if _USE_JUDGE else []
-if _USE_JUDGE and _DEFAULT_JUDGE_BACKEND not in _LOCAL_JUDGE_BACKENDS and os.getenv("HF_HUB_OFFLINE"):
+# Refusal rules whose tasks run the LLM judge. Unset: the generic variants
+# only, which measure refusals with it only (the strict ones have the
+# refusal_format_* metrics). LUCIOLE_RAG_USE_JUDGE=1: both; 0: neither.
+_USE_JUDGE_SETTING = os.getenv("LUCIOLE_RAG_USE_JUDGE", "").strip().lower()
+if not _USE_JUDGE_SETTING:
+    _JUDGED_RULES = frozenset({"generic"})
+elif _USE_JUDGE_SETTING in ("1", "true", "yes", "on"):
+    _JUDGED_RULES = frozenset({"strict", "generic"})
+else:
+    _JUDGED_RULES = frozenset()
+_JUDGE_METRICS = [luciole_rag_factual_judge, luciole_rag_refusal_judge]
+if _JUDGED_RULES and _DEFAULT_JUDGE_BACKEND not in _LOCAL_JUDGE_BACKENDS and os.getenv("HF_HUB_OFFLINE"):
     logger.warning(
         "luciole_rag_v2 judge on the remote %r backend with HF_HUB_OFFLINE set: on a node without "
         "outbound network every verdict fails and the judge metrics come out empty. Use "
@@ -1626,8 +1636,11 @@ if _USE_JUDGE and _DEFAULT_JUDGE_BACKEND not in _LOCAL_JUDGE_BACKENDS and os.get
         _DEFAULT_JUDGE_BACKEND,
     )
 _RAG_METRICS = {
-    "strict": [luciole_rag_sample_metrics, *_JUDGE_METRICS],
-    "generic": [luciole_rag_generic_sample_metrics, *_JUDGE_METRICS],
+    rule: [sample_metrics, *(_JUDGE_METRICS if rule in _JUDGED_RULES else [])]
+    for rule, sample_metrics in (
+        ("strict", luciole_rag_sample_metrics),
+        ("generic", luciole_rag_generic_sample_metrics),
+    )
 }
 
 
@@ -1648,13 +1661,13 @@ def _dataset_source(subset: str) -> tuple[str, str, str | None]:
 def _warn_generic_without_judge() -> None:
     logger.warning(
         "luciole_rag_v2 generic variants measure refusals with the judge only: without "
-        "LUCIOLE_RAG_USE_JUDGE=1 their results hold no refusal metric."
+        "the judge (LUCIOLE_RAG_USE_JUDGE=0) their results hold no refusal metric."
     )
 
 
 def _subset_prompt(subset: str, refusal_rule: str = "strict"):
     def prompt(line, task_name: str | None = None) -> Doc:
-        if refusal_rule == "generic" and not _USE_JUDGE:
+        if refusal_rule == "generic" and "generic" not in _JUDGED_RULES:
             _warn_generic_without_judge()
         return luciole_rag_prompt(line, task_name, refusal_rule=refusal_rule, language=SUBSET_LANGUAGE[subset])
 

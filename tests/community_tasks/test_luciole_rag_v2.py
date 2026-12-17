@@ -23,6 +23,7 @@
 import json
 import logging
 import math
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -93,11 +94,44 @@ def test_judge_failures_below_threshold_only_warn(caplog):
     assert [r.levelno for r in caplog.records] == [logging.WARNING]
 
 
-def test_vllm_judge_shares_one_engine_with_recommended_sampling():
+def test_vllm_judge_shares_one_engine_and_decodes_greedily_without_thinking():
     judge = luciole_rag.LucioleRagRefusalJudge(judge_model_name="/weights/judge", judge_backend="vllm")
     options = judge.judge.backend_options
     assert options.share_engine and options.seed == 0 and options.dtype == "auto"
-    assert options.temperature is None and options.top_p is None
+    # Default judge: thinking disabled, so greedy decoding.
+    assert options.temperature == 0.0 and options.top_p is None
+    assert options.chat_template_kwargs == {"enable_thinking": False}
+
+
+@pytest.mark.skipif(
+    any(
+        os.getenv(v) is not None
+        for v in (
+            "LLM_MODEL",
+            "LUCIOLE_RAG_USE_JUDGE",
+            "LUCIOLE_RAG_JUDGE_BACKEND",
+            "LUCIOLE_RAG_JUDGE_ENABLE_THINKING",
+        )
+    ),
+    reason="judge settings overridden in the environment",
+)
+def test_default_judge_is_local_qwen3_32b_without_thinking():
+    assert luciole_rag._JUDGED_RULES == {"generic"}
+    assert luciole_rag._DEFAULT_JUDGE_MODEL == "Qwen/Qwen3-32B"
+    assert luciole_rag._DEFAULT_JUDGE_BACKEND == "vllm"
+    assert luciole_rag._THINKING_DISABLED
+
+
+@pytest.mark.skipif(os.getenv("LUCIOLE_RAG_USE_JUDGE") is not None, reason="judge setting overridden")
+def test_only_generic_variants_run_the_judge_by_default():
+    tasks = {t.name: t for t in luciole_rag.TASKS_TABLE}
+
+    def names(task):
+        return {n for m in tasks[task].metrics for n in as_list(m.metric_name)}
+
+    judge_names = set(luciole_rag.luciole_rag_factual_judge.metric_name)
+    assert judge_names <= names("luciole_rag_v2:tatqa_generic")
+    assert not judge_names & names("luciole_rag_v2:tatqa")
 
 
 def test_parse_failure_logs_raw_response(caplog):
