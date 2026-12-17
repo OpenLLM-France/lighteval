@@ -21,11 +21,15 @@
 # SOFTWARE.
 
 import asyncio
+import copy
 import gc
 import itertools
 import logging
+import math
 import os
+import re
 import time
+import uuid
 from typing import Coroutine, Optional
 
 import torch
@@ -35,14 +39,18 @@ from tqdm import tqdm
 
 from lighteval.data import GenerativeTaskDataset, LoglikelihoodDataset
 from lighteval.models.abstract_model import LightevalModel, ModelConfig
+from lighteval.models.loop_stop import LoopMonitor, LoopStopConfig
 from lighteval.models.model_output import ModelResponse
 from lighteval.models.thinking import (
     DEFAULT_THINKING_BUDGET,
     ThinkingGenSample,
+    channel_output_text,
+    channel_reasoning_ids,
     ensure_reasoning_tags_decodable,
-    reasoning_stop_config,
     resolve_is_thinking_model,
+    resolve_reasoning_spec,
     resolve_reasoning_tags,
+    thinking_answer_budget,
     two_phase_generate,
 )
 from lighteval.models.utils import _simplify_name, uses_chat_template
@@ -65,18 +73,93 @@ def _model_uses_mistral_tokenizer(model_name: str, revision: str = "main") -> bo
 
     The check is local-only (no network), so it is safe under ``HF_HUB_OFFLINE``.
     """
+    return _local_model_file(model_name, "tekken.json", revision) is not None
+
+
+def _local_model_file(model_name: str, filename: str, revision: str = "main") -> Optional[str]:
+    """Path of a model file in a local directory or in the local HF cache, without network access."""
     # Local directory: look for the file directly.
     if os.path.isdir(model_name):
-        return os.path.isfile(os.path.join(model_name, "tekken.json"))
+        path = os.path.join(model_name, filename)
+        return path if os.path.isfile(path) else None
     # Hub repo id: look in the local HF cache (resolves the revision ref offline).
     try:
         from huggingface_hub import try_to_load_from_cache
 
-        cached = try_to_load_from_cache(model_name, "tekken.json", revision=revision)
-        return isinstance(cached, str)
+        cached = try_to_load_from_cache(model_name, filename, revision=revision)
+        return cached if isinstance(cached, str) else None
     except Exception as e:  # pragma: no cover - detection must never be fatal
-        logger.debug("Could not determine tokenizer backend for %s: %s", model_name, e)
-        return False
+        logger.debug("Could not look for %s of %s: %s", filename, model_name, e)
+        return None
+
+
+def _mistral_default_system_prompt(model_name: str, revision: str = "main") -> Optional[str]:
+    """Default system prompt that the model's HF chat template adds when none is given, if any.
+
+    vLLM's ``tokenizer_mode="mistral"`` renders conversations with mistral_common, which does not
+    add the default system message defined in the model's ``chat_template.jinja`` (e.g. the
+    Ministral-3 Reasoning prompt that makes the model reason in ``[THINK]...[/THINK]``). Render that
+    template for a single user message, as the HF tokenizer would, and return its system part.
+    """
+    path = _local_model_file(model_name, "chat_template.jinja", revision)
+    if path is None:
+        return None
+    try:
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+        def raise_exception(message):
+            raise ValueError(message)
+
+        env = ImmutableSandboxedEnvironment(
+            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+        )
+        env.globals["raise_exception"] = raise_exception
+        env.globals["strftime_now"] = lambda fmt: time.strftime(fmt)
+        with open(path) as f:
+            rendered = env.from_string(f.read()).render(
+                messages=[{"role": "user", "content": "x"}], add_generation_prompt=True, bos_token="", eos_token=""
+            )
+    except Exception as e:
+        logger.warning("Could not render the chat template of %s to find its default system prompt: %s", model_name, e)
+        return None
+    match = re.search(r"\[SYSTEM_PROMPT\](.*?)\[/SYSTEM_PROMPT\]", rendered, re.S)
+    return match.group(1) if match and match.group(1) else None
+
+
+class _MistralTokenIdsChatTokenizer:
+    """vLLM Mistral tokenizer whose ``apply_chat_template`` always returns mistral_common's token ids.
+
+    Lighteval renders a conversation with ``tokenize=False`` and then encodes the result. Older vLLM
+    versions (e.g. 0.12) ignore ``tokenize=False`` for Mistral tokenizers and return token ids, which
+    the encoding step passes through unchanged. Newer ones (e.g. 0.33) return a string, whose control
+    tokens (``<s>``, ``[INST]``, ``[/INST]``, ``</s>``...) the Mistral tokenizer then encodes as plain
+    text: the model sees no real turn structure, and with few-shot examples it imitates the textual
+    ``</s>[INST]`` and continues with a new user turn. Always tokenizing keeps the native encoding,
+    in which text such as ``[THINK]`` written in a system prompt also stays plain text. Every other
+    attribute is the wrapped tokenizer's.
+    """
+
+    def __init__(self, tokenizer):
+        object.__setattr__(self, "_tokenizer", tokenizer)
+
+    def __getattr__(self, name):
+        return getattr(self._tokenizer, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._tokenizer, name, value)
+
+    def __call__(self, *args, **kwargs):
+        return self._tokenizer(*args, **kwargs)
+
+    def __len__(self):
+        return len(self._tokenizer)
+
+    def apply_chat_template(self, *args, **kwargs):
+        kwargs["tokenize"] = True
+        ids = self._tokenizer.apply_chat_template(*args, **kwargs)
+        if not isinstance(ids, list) and hasattr(ids, "keys") and "input_ids" in ids.keys():
+            ids = ids["input_ids"]
+        return list(ids)
 
 
 if is_package_available("vllm"):
@@ -134,6 +217,165 @@ def _filter_vllm_kwargs(kwargs: dict) -> dict:
         return {k: v for k, v in kwargs.items() if k in valid}
     except Exception:
         return kwargs
+
+
+def _ended_at_eos(finish_reason: Optional[str], stop_reason, own_stop_token_ids) -> bool:
+    """Whether a vLLM generation ended because the model emitted an end-of-sequence token.
+
+    vLLM reports finish_reason "stop" for any stop. The model's primary EOS gives no stop_reason, but
+    the other ``eos_token_id`` of its ``generation_config.json`` (e.g. Luciole's ``</s>`` next to
+    ``<|im_end|>``, Olmo-3's ``<|endoftext|>``) are added to ``stop_token_ids`` and reported as
+    stop_reason. So a stop is an EOS unless it is on one of our own stops: a stop string (always
+    ours) or one of ``own_stop_token_ids`` (e.g. a special reasoning end tag like Mistral
+    ``[/THINK]``). Hitting the budget gives finish_reason "length".
+    """
+    if finish_reason != "stop":
+        return False
+    if stop_reason is None:
+        return True
+    return isinstance(stop_reason, int) and stop_reason not in own_stop_token_ids
+
+
+class _StreamedReasoning:
+    """State of one reasoning generated by `generate_with_loop_stop`."""
+
+    def __init__(self, loop_stop: LoopStopConfig, own_stop_token_ids: frozenset = frozenset()):
+        self.monitor = LoopMonitor(loop_stop)
+        self.own_stop_token_ids = own_stop_token_ids
+        self.text = ""
+        self.token_ids: list[int] = []
+        self.finish_reason: Optional[str] = None
+        self.stop_reason = None
+        self.loop_stopped = False
+        self.done = False
+
+    def to_sample(self) -> ThinkingGenSample:
+        return ThinkingGenSample(
+            text=self.text,
+            token_ids=list(self.token_ids),
+            ended_at_eos=_ended_at_eos(self.finish_reason, self.stop_reason, self.own_stop_token_ids),
+            hit_max_tokens=self.finish_reason == "length",
+            loop_stopped=self.loop_stopped,
+        )
+
+
+def _add_loop_stop_requests(
+    llm, inputs: list[list[int]], sampling_params, loop_stop: LoopStopConfig, states: dict
+) -> list:
+    """Add the requests of `generate_with_loop_stop` to the engine, as ``LLM.generate`` would.
+
+    Fills ``states`` (by request id) as requests are added, so that they can be aborted if adding
+    the next one fails, and returns the states grid per input.
+    """
+    from vllm.sampling_params import RequestOutputKind
+
+    engine = llm.llm_engine
+    # Recent vLLM renders prompts before adding them to the engine (LLM.generate does the same).
+    render = getattr(llm, "_preprocess_cmpl_one", None)
+    prefix = f"lighteval-loop-stop-{uuid.uuid4().hex}"
+    # Our own stop token ids, before vLLM adds the model's other EOS ids to a request's copy.
+    own_stop_token_ids = frozenset(sampling_params.stop_token_ids or ())
+    grid: list[list[_StreamedReasoning]] = []
+    for i, prompt_ids in enumerate(inputs):
+        row = []
+        for j in range(sampling_params.n):
+            # Like vLLM for n > 1: one single-sample request per sample, seed + index if seeded.
+            params = copy.copy(sampling_params)
+            params.n = 1
+            if sampling_params.seed is not None:
+                params.seed = sampling_params.seed + j
+            params.output_kind = RequestOutputKind.DELTA  # stream new tokens at every step
+            prompt = TokensPrompt(prompt_token_ids=list(prompt_ids))
+            if render is not None:
+                prompt = render(prompt)
+            request_id = f"{prefix}-{i}-{j}"
+            state = _StreamedReasoning(loop_stop, own_stop_token_ids)
+            engine.add_request(request_id, prompt, params)
+            states[request_id] = state
+            row.append(state)
+        grid.append(row)
+    return grid
+
+
+def _run_loop_stop_engine(engine, states: dict, pbar) -> int:
+    """Step the engine until every request has ended or been stopped. Returns the number stopped."""
+    num_loop_stopped = 0
+    while engine.has_unfinished_requests():
+        to_abort = []
+        for output in engine.step():
+            state = states.get(output.request_id)
+            if state is None or state.done:
+                continue
+            completion = output.outputs[0]
+            state.text += completion.text
+            state.token_ids.extend(completion.token_ids)
+            if output.finished:
+                # Closed (end tag, EOS) or out of budget: never cut a generation that has ended.
+                state.finish_reason = completion.finish_reason
+                state.stop_reason = completion.stop_reason
+                state.done = True
+                pbar.update(1)
+            elif state.monitor.update(len(state.token_ids), lambda _k, st=state: st.text) is not None:
+                state.loop_stopped = True
+                state.done = True
+                to_abort.append(output.request_id)
+                num_loop_stopped += 1
+                pbar.update(1)
+        if to_abort:
+            engine.abort_request(to_abort)
+    return num_loop_stopped
+
+
+def generate_with_loop_stop(
+    llm, inputs: list[list[int]], sampling_params, loop_stop: LoopStopConfig, use_tqdm: bool = True
+) -> list[list[ThinkingGenSample]]:
+    """Generate with vLLM, stopping the generations that loop as soon as the loop is confirmed.
+
+    This reproduces ``llm.generate(...)`` (the same requests, added in the same order, run by the
+    same engine loop) but drives the engine step by step: each request streams its new tokens, the
+    loop checks of `LoopMonitor` run every ``loop_stop.interval`` tokens, and a request confirmed as
+    looping is aborted while the others keep running. Nothing is re-submitted, so a generation that
+    is not stopped is produced exactly as by ``llm.generate`` given the same batch.
+
+    Like vLLM, ``n > 1`` is expanded into ``n`` single-sample requests, with ``seed + index`` when a
+    seed is set. Relies only on the offline engine API that ``LLM.generate`` itself uses
+    (``add_request``, ``step``, ``abort_request``, ``has_unfinished_requests``), stable since
+    vLLM 0.10. Returns one list of samples per input, in input order.
+    """
+    engine = llm.llm_engine
+    if engine.has_unfinished_requests():
+        raise RuntimeError("The vLLM engine has unfinished requests: cannot run loop-stopping generation.")
+    states: dict[str, _StreamedReasoning] = {}
+    pbar = None
+    try:
+        grid = _add_loop_stop_requests(llm, inputs, sampling_params, loop_stop, states)
+        pbar = tqdm(total=len(states), desc="Reasoning (with loop stopping)", disable=not use_tqdm)
+        num_loop_stopped = _run_loop_stop_engine(engine, states, pbar)
+    except BaseException:
+        # Leave the engine clean for the next calls, then re-raise.
+        _abort_pending(engine, states)
+        raise
+    finally:
+        if pbar is not None:
+            pbar.close()
+
+    unfinished = sum(not state.done for state in states.values())
+    if unfinished:
+        raise RuntimeError(f"{unfinished} loop-stopping requests ended without a final output.")
+    logger.info(f"Loop stopping: {num_loop_stopped}/{len(states)} reasoning traces stopped in a loop.")
+    return [[state.to_sample() for state in row] for row in grid]
+
+
+def _abort_pending(engine, states: dict) -> None:
+    """Best-effort abort of the requests still running after an error (including partially added ones)."""
+    pending = [request_id for request_id, state in states.items() if not state.done]
+    try:
+        if pending:
+            engine.abort_request(pending)
+        elif engine.has_unfinished_requests():
+            logger.warning("The vLLM engine still has unfinished requests after an error.")
+    except Exception as e:  # pragma: no cover - best effort cleanup
+        logger.warning(f"Could not abort pending vLLM requests after an error: {e}")
 
 
 def _infer_vllm_max_length(model) -> Optional[int]:
@@ -200,6 +442,11 @@ class VLLMModelConfig(ModelConfig):
             Quantization method.
         load_format (str | None):
             The format of the model weights to load. choices: auto, pt, safetensors, npcache, dummy, tensorizer, sharded_state, gguf, bitsandbytes, mistral, runai_streamer.
+        engine_kwargs (dict | None):
+            Extra keyword arguments passed as-is to the vLLM engine (``EngineArgs``), overriding the
+            ones lighteval sets, e.g. ``engine_kwargs={mamba_ssm_cache_dtype:float32}`` for hybrid
+            models that need a float32 Mamba state (OVHaiLLM Olala: a bf16 state makes long generations
+            degrade into repetition loops). Arguments unknown to the installed vLLM are dropped.
         swap_space (PositiveInt):
             CPU swap space size in GiB per GPU. Defaults to 4.
         seed (NonNegativeInt):
@@ -223,6 +470,11 @@ class VLLMModelConfig(ModelConfig):
         override_chat_template (bool):
             If True, we force the model to use a chat template. If alse, we prevent the model from using
             a chat template. If None, we use the default (true if present in the tokenizer, false otherwise)
+        mistral_default_system_prompt (bool):
+            For Mistral models with a ``tekken.json`` tokenizer (run with vLLM's ``tokenizer_mode="mistral"``),
+            whether to use the default system prompt of the model's HF chat template when no system prompt is
+            given (mistral_common does not add it). Set to False to send no system prompt, as mistral_common
+            (and EuroEval) do. Defaults to True.
         generation_parameters (GenerationParameters, optional, defaults to empty GenerationParameters):
             Configuration parameters that control text generation behavior, including
             temperature, top_p, max_new_tokens, etc.
@@ -272,6 +524,7 @@ class VLLMModelConfig(ModelConfig):
     )
     quantization: str | None = None
     load_format: str | None = None
+    engine_kwargs: dict | None = None  # extra vLLM EngineArgs, e.g. {"mamba_ssm_cache_dtype": "float32"}
     swap_space: PositiveInt = 4  # CPU swap space size (GiB) per GPU.
     seed: NonNegativeInt = 1234
     trust_remote_code: bool = False
@@ -285,6 +538,46 @@ class VLLMModelConfig(ModelConfig):
     subfolder: str | None = None
     is_async: bool = False  # Whether to use the async version or sync version of the model
     override_chat_template: bool = None
+    mistral_default_system_prompt: bool = True
+
+
+def _structured_outputs(grammar):
+    """vLLM `StructuredOutputsParams` for a task's `generation_grammar`, or None without grammar.
+
+    The grammar follows `huggingface_hub.TextGenerationInputGrammarType` (`type` and `value`, as an
+    object or a dict): `json` / `json_schema` constrain the output to a JSON schema, `regex` to a
+    regular expression.
+    """
+    if grammar is None:
+        return None
+    from vllm.sampling_params import StructuredOutputsParams
+
+    kind = grammar["type"] if isinstance(grammar, dict) else grammar.type
+    value = grammar["value"] if isinstance(grammar, dict) else grammar.value
+    if kind in ("json", "json_schema"):
+        return StructuredOutputsParams(json=value)
+    if kind == "regex":
+        return StructuredOutputsParams(regex=value)
+    raise ValueError(f"Unsupported generation grammar type for vLLM: {kind!r}")
+
+
+def cap_generation_budget(max_new_tokens: int | None, max_length: int | None, prompt_lengths: list[int]) -> int | None:
+    """Cap a generation budget that alone fills the model's context, so that the prompts still fit.
+
+    A budget of at least ``max_length`` (e.g. 16k new tokens on an 8k model) leaves no room for the
+    prompt, which would make the context truncation fail: it is reduced to what fits after the
+    longest prompt. Smaller budgets are returned unchanged (the context may then be truncated).
+    """
+    if not max_new_tokens or max_length is None or max_new_tokens < max_length or not prompt_lengths:
+        return max_new_tokens
+    longest = max(prompt_lengths)
+    if longest >= max_length:
+        return max_new_tokens
+    logger.warning(
+        f"{max_new_tokens=} does not fit in {max_length=} with a prompt of {longest} tokens: "
+        f"the generation is capped to {max_length - longest} tokens."
+    )
+    return max_length - longest
 
 
 @requires("vllm")
@@ -325,6 +618,20 @@ class VLLMModel(LightevalModel):
                     "Mistral tekken models carry a chat template via mistral_common; enabling "
                     "use_chat_template (set override_chat_template=False to force completion mode)."
                 )
+            # mistral_common ignores the default system prompt of the HF chat template: use it as the
+            # system prompt unless one is given. Set on the config, so it is logged with the results
+            # and changes the sample-cache key.
+            if self.use_chat_template and config.system_prompt is None and config.mistral_default_system_prompt:
+                default_system_prompt = _mistral_default_system_prompt(
+                    config.tokenizer or config.model_name, config.revision
+                )
+                if default_system_prompt is not None:
+                    config.system_prompt = default_system_prompt
+                    logger.info(
+                        "Using the default system prompt of the model's chat template (not applied by "
+                        "mistral_common): %r",
+                        default_system_prompt[:100] + ("..." if len(default_system_prompt) > 100 else ""),
+                    )
         self._tokenizer = self._create_auto_tokenizer(config)
 
         self._max_length = (
@@ -360,22 +667,29 @@ class VLLMModel(LightevalModel):
             config.generation_parameters.thinking_budget is not None,
             config.chat_template_kwargs,
         )
-        # Reasoning tags this model actually emits (``<think>``/``</think>`` by default, or e.g.
-        # Mistral ``[THINK]``/``[/THINK]`` when declared as special tokens).
-        self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)
+        # How this model delimits reasoning from answer: ``<think>``/``</think>`` by default, Mistral
+        # ``[THINK]``/``[/THINK]`` when declared as special tokens, or harmony ``analysis``/``final``
+        # channels (e.g. Olala). Drives the two-phase stop/split (see _greedy_until).
+        self.reasoning_spec = resolve_reasoning_spec(self.tokenizer)
+        self.reasoning_tags = resolve_reasoning_tags(self.tokenizer)  # tag pair, for the check below
+        # Channel models: single-phase outputs are re-decoded without the channel names (see _greedy_until).
+        self._channel_ids = channel_reasoning_ids(self.tokenizer) if self.reasoning_spec.is_channel else None
         if self.is_thinking_model:
             logger.info(
                 "Detected a thinking model: reasoning will be generated with a separate budget "
                 f"(thinking_budget={self.config.generation_parameters.thinking_budget or DEFAULT_THINKING_BUDGET}) "
-                f"and max_new_tokens/generation_size will apply only to the answer after {self.reasoning_tags[1]}."
+                f"and max_new_tokens/generation_size will apply only to the answer (reasoning delimiter: "
+                f"{self.reasoning_spec.label})."
             )
             # vLLM decodes with skip_special_tokens=True by default, which strips special reasoning
             # tags (e.g. Mistral [THINK]/[/THINK]) from the text. vLLM can still stop phase 1 on the
             # tag's token id (see reasoning_stop_config), so that case is handled; fail fast only if
-            # the tag is stripped AND there is no token id to stop on.
-            ensure_reasoning_tags_decodable(
-                self.tokenizer, self.reasoning_tags, skip_special_tokens=True, token_id_stop_supported=True
-            )
+            # the tag is stripped AND there is no token id to stop on. Channel models already stop on
+            # the <|channel_end|> token id, so they never hit this.
+            if not self.reasoning_spec.is_channel:
+                ensure_reasoning_tags_decodable(
+                    self.tokenizer, self.reasoning_tags, skip_special_tokens=True, token_id_stop_supported=True
+                )
 
         # Initialize cache for tokenization and predictions
         self._cache = SampleCache(config)
@@ -506,6 +820,8 @@ class VLLMModel(LightevalModel):
             self.model_args["quantization"] = config.quantization
         if config.load_format is not None:
             self.model_args["load_format"] = config.load_format
+        if config.engine_kwargs:
+            self.model_args.update(config.engine_kwargs)
 
         if config.prefill_context_parallel_size > 1 or config.decode_context_parallel_size > 1:
             from importlib.metadata import version as get_package_version
@@ -568,6 +884,8 @@ class VLLMModel(LightevalModel):
         )
         if hasattr(tokenizer, "eos_token"):
             tokenizer.pad_token = tokenizer.eos_token
+        if self._tokenizer_mode == "mistral":
+            tokenizer = _MistralTokenIdsChatTokenizer(tokenizer)
         return tokenizer
 
     @cached(SamplingMethod.GENERATIVE)
@@ -646,6 +964,12 @@ class VLLMModel(LightevalModel):
                 stop_tokens = split[0].stop_sequences or []
 
             max_new_tokens = self.config.generation_parameters.max_new_tokens or split[0].generation_size
+            max_new_tokens = thinking_answer_budget(
+                split[0],
+                max_new_tokens,
+                self.is_thinking_model,
+                overridden=bool(self.config.generation_parameters.max_new_tokens),
+            )
             num_samples = split[0].num_samples
 
             context = [self.prompt_manager.prepare_prompt(doc) for doc in split]
@@ -666,13 +990,22 @@ class VLLMModel(LightevalModel):
             else:
                 thinking_budget = None
                 truncation_budget = max_new_tokens
+                max_new_tokens = truncation_budget = cap_generation_budget(
+                    max_new_tokens, self.max_length, [len(ids) for ids in inputs]
+                )
 
             inputs = self._truncate_context(inputs, truncation_budget)
 
             if self.is_thinking_model:
-                # Stop phase 1 on the end tag's token id (robust when decoding strips a special tag,
-                # e.g. Mistral [/THINK]) or, for string tags (</think>), fall back to the string stop.
-                close_tag_ids, stop_thinking_token_ids = reasoning_stop_config(self.tokenizer, self.reasoning_tags[1])
+                if any(doc.generation_grammar is not None for doc in split):
+                    logger.warning(
+                        "The generation grammar of the task is not applied to a thinking model (as EuroEval "
+                        "does for reasoning models): its answer is generated freely."
+                    )
+                # Delimit reasoning via the model's reasoning spec: tag pair (stop on the end tag's
+                # string and/or token id) or harmony channels (stop phase 1 on <|channel_end|>, re-open
+                # the final channel, present the combined text with the canonical </think> delimiter).
+                spec = self.reasoning_spec
                 results.extend(
                     two_phase_generate(
                         inputs=inputs,
@@ -681,9 +1014,15 @@ class VLLMModel(LightevalModel):
                         answer_budget=max_new_tokens,
                         num_samples=num_samples,
                         generate_fn=self._thinking_generate_fn,
-                        close_tag_ids=close_tag_ids,
-                        end_tag=self.reasoning_tags[1],
-                        stop_thinking_token_ids=stop_thinking_token_ids,
+                        close_tag_ids=spec.between_ids,
+                        end_tag=spec.text_delimiter,
+                        stop_thinking_token_ids=spec.stop_token_ids,
+                        stop_thinking_strings=spec.stop_strings,
+                        trailing_strip_ids=spec.trailing_strip_ids,
+                        trailing_strip_text=spec.trailing_strip_text,
+                        loop_stop=LoopStopConfig.from_generation_parameters(self.config.generation_parameters),
+                        loop_stop_generate_fn=self._loop_stop_generate_fn,
+                        decode_fn=self.tokenizer.decode,
                     )
                 )
                 continue
@@ -693,12 +1032,22 @@ class VLLMModel(LightevalModel):
                 max_new_tokens=max_new_tokens,
                 stop_tokens=stop_tokens,
                 returns_logits=False,
+                grammars=[doc.generation_grammar for doc in split],
                 num_samples=num_samples,
             )
 
             for i, vllm_output in enumerate(vllm_outputs):
                 output_token_ids = [outputs.token_ids for outputs in vllm_output.outputs]
                 result = [output.text for output in vllm_output.outputs]
+                if self._channel_ids is not None:
+                    # The channel delimiters are stripped when decoding but not the channel names
+                    # ("finalC" for <|channel_start|>final<|content|>C): keep the answer channel.
+                    result = [
+                        text
+                        if (parsed := channel_output_text(ids, self.tokenizer, self._channel_ids)) is None
+                        else parsed
+                        for text, ids in zip(result, output_token_ids)
+                    ]
                 input_token_ids = vllm_output.prompt_token_ids
 
                 cur_response = ModelResponse(
@@ -736,21 +1085,79 @@ class VLLMModel(LightevalModel):
             returns_logits=False,
             num_samples=num_samples,
         )
-        # A phase-1 sample ended on EOS (the model finished its turn) when vLLM reports finish_reason
-        # "stop" with no stop_reason: a stop on the end tag string or token id sets stop_reason to it,
-        # and hitting the budget gives finish_reason "length". See two_phase_generate for how this is
-        # used to skip the answer phase.
+        # A phase-1 sample that ended on EOS (the model finished its turn) skips the answer phase,
+        # see two_phase_generate.
+        own_stop_token_ids = frozenset(stop_thinking_token_ids or ())
         return [
             [
                 ThinkingGenSample(
                     text=sample.text,
                     token_ids=list(sample.token_ids),
-                    ended_at_eos=(sample.finish_reason == "stop" and sample.stop_reason is None),
+                    ended_at_eos=_ended_at_eos(sample.finish_reason, sample.stop_reason, own_stop_token_ids),
                 )
                 for sample in out.outputs
             ]
             for out in outputs
         ]
+
+    def _generation_sampling_params(
+        self,
+        max_new_tokens: Optional[int],
+        stop_tokens: Optional[list[str]],
+        stop_token_ids: Optional[list[int]],
+        returns_logits: Optional[bool],
+        num_samples: int,
+    ) -> "SamplingParams":
+        sampling_params = SamplingParams(**self.config.generation_parameters.to_vllm_dict())
+        sampling_params.n = num_samples
+        sampling_params.max_tokens = max_new_tokens
+        sampling_params.stop = stop_tokens
+        if stop_token_ids:
+            sampling_params.stop_token_ids = stop_token_ids
+        sampling_params.logprobs = 1 if returns_logits else 0
+        if num_samples > 1 and sampling_params.temperature == 0:
+            raise ValueError(
+                "num_samples > 1 is not supported with temperature=0, please set temperature > 0 or use non sampling metrics."
+            )
+        return sampling_params
+
+    def _loop_stop_generate_fn(
+        self,
+        inputs: list[list[int]],
+        max_new_tokens: int,
+        stop_tokens: list[str],
+        stop_thinking_token_ids: list[int],
+        num_samples: int,
+        loop_stop: LoopStopConfig,
+    ) -> list[list[ThinkingGenSample]]:
+        """Reasoning phase with in-flight loop stopping (see `generate_with_loop_stop`).
+
+        Same sampling parameters as `_thinking_generate_fn`; with data parallelism, each Ray worker
+        runs the step loop on its own share of the prompts.
+        """
+        sampling_params = self._generation_sampling_params(
+            max_new_tokens, stop_tokens, stop_thinking_token_ids, False, num_samples
+        )
+        if self.data_parallel_size > 1:
+
+            @ray.remote(
+                num_gpus=self.tensor_parallel_size * self.pipeline_parallel_size * self.prefill_context_parallel_size
+            )
+            def run_one_model(model_args: dict, sampling_params: SamplingParams, requests, loop_stop):
+                llm = LLM(**_filter_vllm_kwargs(model_args))
+                return generate_with_loop_stop(llm, requests, sampling_params, loop_stop)
+
+            # Same interleaved dispatch and re-ordering as _generate.
+            requests = [list(x) for x in distribute(self.data_parallel_size, inputs)]
+            object_refs = [run_one_model.remote(self.model_args, sampling_params, req, loop_stop) for req in requests]
+            results = ray.get(object_refs)
+            ray.shutdown()
+            return [
+                x
+                for x in itertools.chain.from_iterable(itertools.zip_longest(*[list(x) for x in results]))
+                if x is not None
+            ]
+        return generate_with_loop_stop(self.model, inputs, sampling_params, loop_stop)
 
     def _generate(
         self,
@@ -761,22 +1168,26 @@ class VLLMModel(LightevalModel):
         returns_logits: Optional[bool] = False,
         num_samples: int = 1,
         generate: bool = True,
+        grammars: Optional[list] = None,
     ) -> list:
-        """Contains the actual logic of the generation."""
-        sampling_params = SamplingParams(**self.config.generation_parameters.to_vllm_dict())
+        """Contains the actual logic of the generation.
 
+        `grammars` (optional, one per input) constrains each generation with vLLM's structured outputs
+        (see `_structured_outputs`); with any grammar, `sampling_params` becomes one per input.
+        """
         if generate:
-            sampling_params.n = num_samples
-            sampling_params.max_tokens = max_new_tokens
-            sampling_params.stop = stop_tokens
-            if stop_token_ids:
-                sampling_params.stop_token_ids = stop_token_ids
-            sampling_params.logprobs = 1 if returns_logits else 0
-            if num_samples > 1 and sampling_params.temperature == 0:
-                raise ValueError(
-                    "num_samples > 1 is not supported with temperature=0, please set temperature > 0 or use non sampling metrics."
-                )
+            sampling_params = self._generation_sampling_params(
+                max_new_tokens, stop_tokens, stop_token_ids, returns_logits, num_samples
+            )
+            if grammars is not None and any(grammar is not None for grammar in grammars):
+                per_input = []
+                for grammar in grammars:
+                    params = copy.copy(sampling_params)
+                    params.structured_outputs = _structured_outputs(grammar)
+                    per_input.append(params)
+                sampling_params = per_input
         else:
+            sampling_params = SamplingParams(**self.config.generation_parameters.to_vllm_dict())
             sampling_params.temperature = 0
             sampling_params.prompt_logprobs = 1
             sampling_params.max_tokens = 1
@@ -788,7 +1199,7 @@ class VLLMModel(LightevalModel):
             @ray.remote(
                 num_gpus=self.tensor_parallel_size * self.pipeline_parallel_size * self.prefill_context_parallel_size
             )
-            def run_inference_one_model(model_args: dict, sampling_params: SamplingParams, requests):
+            def run_inference_one_model(model_args: dict, sampling_params, requests):
                 llm = LLM(**_filter_vllm_kwargs(model_args))
                 return llm.generate(
                     # prompt_token_ids=requests, # vllm 0.10.1
@@ -799,7 +1210,12 @@ class VLLMModel(LightevalModel):
             # dispatch requests to all self.data_parallel_size workers, in interleaved fashion
             # interleaved important to balance context lengths across workers
             requests = [list(x) for x in distribute(self.data_parallel_size, inputs)]
-            inputs = ((self.model_args, sampling_params, req) for req in requests)
+            if isinstance(sampling_params, list):
+                # Same interleaved distribution as the requests, so each keeps its own parameters.
+                params = [list(x) for x in distribute(self.data_parallel_size, sampling_params)]
+            else:
+                params = [sampling_params] * len(requests)
+            inputs = ((self.model_args, p, req) for p, req in zip(params, requests))
             object_refs = [run_inference_one_model.remote(*x) for x in inputs]
             results = ray.get(object_refs)
             # Invoke ray.shutdown() to prevent hang-ups if subsequent calls required.
@@ -823,6 +1239,35 @@ class VLLMModel(LightevalModel):
     @cached(SamplingMethod.LOGPROBS)
     def loglikelihood(self, docs: list[Doc]) -> list[ModelResponse]:
         return self._loglikelihood_tokens(docs)
+
+    @staticmethod
+    def _has_nan_logprob(input_ids: list[int], output) -> bool:
+        """Whether any prompt logprob of ``input_ids`` came back as NaN."""
+        for token, logprobs in zip(input_ids, output.prompt_logprobs or []):
+            if logprobs is not None and token in logprobs and math.isnan(logprobs[token].logprob):
+                return True
+        return False
+
+    def _rescore_nan_logprobs(self, inputs: list[list[int]], outputs: list) -> list:
+        """Re-score the requests whose prompt logprobs contain NaN, first together, then one by one.
+
+        Some vLLM kernels (seen with hybrid Mamba/MoE models such as Olala) occasionally return NaN
+        for a few requests of a large batch, depending on the batch composition. The same requests
+        score fine in a smaller batch, so only those are re-run.
+        """
+        bad = [i for i, (inp, out) in enumerate(zip(inputs, outputs)) if self._has_nan_logprob(inp, out)]
+        if not bad:
+            return outputs
+        logger.warning(f"{len(bad)}/{len(inputs)} loglikelihood requests returned NaN logprobs; re-scoring them.")
+        for i, out in zip(bad, self._generate([inputs[i] for i in bad], generate=False)):
+            outputs[i] = out
+        for i in bad:
+            if self._has_nan_logprob(inputs[i], outputs[i]):
+                outputs[i] = self._generate([inputs[i]], generate=False)[0]
+        still_bad = sum(self._has_nan_logprob(inputs[i], outputs[i]) for i in bad)
+        if still_bad:
+            raise RuntimeError(f"{still_bad} loglikelihood requests still return NaN logprobs after re-scoring.")
+        return outputs
 
     def _loglikelihood_tokens(
         self,
@@ -850,7 +1295,7 @@ class VLLMModel(LightevalModel):
             # Left truncate the inputs to the maximum length
             if self.max_length:  # can be None if the model is initialized with ray
                 inputs = [input[-self.max_length :] for input in inputs]
-            outputs = self._generate(inputs, generate=False)
+            outputs = self._rescore_nan_logprobs(inputs, list(self._generate(inputs, generate=False)))
 
             # # Fix the effect of prefix caching on logprobs
             # for i, output in enumerate(outputs):
@@ -972,6 +1417,8 @@ class AsyncVLLMModel(VLLMModel):
             import json as _json
 
             self.model_args.setdefault("hf_overrides", {}).update(_json.loads(_hfo))
+        if config.engine_kwargs:
+            self.model_args.update(config.engine_kwargs)
 
         if config.data_parallel_size > 1:
             self._batch_size = "auto"

@@ -30,6 +30,8 @@ from typing import Any, Optional
 from typer import Argument, Option
 from typing_extensions import Annotated
 
+from lighteval.utils.utils import DEFAULT_REASONING_TAG_PAIRS
+
 
 # Help panel names for consistent organization
 HELP_PANEL_NAME_1 = "Common Parameters"
@@ -110,7 +112,7 @@ reasoning_tags = Arg(
             rich_help_panel=HELP_PANEL_NAME_1,
         ),
     ],
-    default="[('<think>', '</think>'), ('[THINK]', '[/THINK]')]",
+    default=str(list(DEFAULT_REASONING_TAG_PAIRS)),
 )
 
 

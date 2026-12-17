@@ -456,6 +456,24 @@ aime25 = LightevalTaskConfig(
     metrics=[Metrics.pass_at_k_math(sample_params={"k": 1, "n": 1})],
     version=3,
 )
+# Same data as aime25, scored as pass@1 averaged over n=5 samples. Sampling (temperature
+# > 0) is required for n > 1 but is left at the model default here: set it at run time via
+# the model's generation_parameters (e.g. in auto_eval.py), so this task keeps default
+# generation parameters.
+aime25_5 = LightevalTaskConfig(
+    name="aime25-5",
+    suite=["lighteval"],
+    prompt_function=prompt.aime_prompt_fn,
+    hf_repo="yentinglin/aime_2025",
+    hf_subset="default",
+    hf_avail_splits=["train"],
+    evaluation_splits=["train"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=16000,
+    metrics=[Metrics.pass_at_k_math(sample_params={"k": 1, "n": 5})],
+    version=0,
+)
 aime25_gpassk = LightevalTaskConfig(
     name="aime25_gpassk",
     suite=["lighteval"],

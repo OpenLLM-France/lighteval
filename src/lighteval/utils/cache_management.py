@@ -62,6 +62,10 @@ class TaskID:
         return int.from_bytes(hashlib.sha256(str(self).encode()).digest(), byteorder="big")
 
 
+# Model config fields (and their default) that are left out of the model hash at their default value.
+HASH_FIELDS_ADDED_LATER = {"mistral_default_system_prompt": True}
+
+
 class SampleCache:
     """Disk-based cache for sample evaluation results using HuggingFace datasets.
     The model hash is a hash of the model config, to make sure we rerun the eval if any parameter changes
@@ -147,6 +151,11 @@ class SampleCache:
         """
         # Use Pydantic's model_dump instead of asdict for BaseModel
         config_dict = model_config.model_dump()
+        # Options added after caches were created only enter the hash when they differ from their
+        # default, so that adding them does not invalidate the existing caches.
+        for key, default in HASH_FIELDS_ADDED_LATER.items():
+            if config_dict.get(key, default) == default:
+                config_dict.pop(key, None)
         config_str = json.dumps(config_dict, sort_keys=True, default=str)
         return hashlib.sha256(config_str.encode()).hexdigest()[:16]
 
@@ -167,8 +176,10 @@ class SampleCache:
             return "NO_HASH"
         if full_task_name not in self._task_hashes:
             task_suite, task_name, _ = full_task_name.split("|")
+            # Sorted by full name: the configs are not orderable, and a task can be requested with
+            # several numbers of few-shot examples in the same run (e.g. "task|0" and "task|5").
             task_configs: list[LightevalTaskConfig] = sorted(
-                self.registry.task_to_configs[f"{task_suite}|{task_name}"]
+                self.registry.task_to_configs[f"{task_suite}|{task_name}"], key=lambda config: config.full_name
             )
             config_str = "|".join([task_config.__str__(lite=True) for task_config in task_configs])
             # Replace "<function xxx at 0x7fabd0cf8970>" by just "<function xxx>"

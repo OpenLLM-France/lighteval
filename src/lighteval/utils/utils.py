@@ -279,9 +279,13 @@ def safe_divide(numerator: np.ndarray, denominator: float, default_value: float 
 
 
 # Reasoning/thinking tag pairs recognized by default across the codebase: `<think>` (DeepSeek-R1,
-# Qwen3, ...) and `[THINK]` (Mistral / Magistral). Kept as the single source of truth for the
-# helpers below and for the CLI/pipeline `reasoning_tags` default.
-DEFAULT_REASONING_TAG_PAIRS = (("<think>", "</think>"), ("[THINK]", "[/THINK]"))
+# Qwen3, ...), `[THINK]` (Mistral / Magistral) and `<|inner_prefix|>` (Apertus). Kept as the single
+# source of truth for the helpers below and for the CLI/pipeline `reasoning_tags` default.
+DEFAULT_REASONING_TAG_PAIRS = (
+    ("<think>", "</think>"),
+    ("[THINK]", "[/THINK]"),
+    ("<|inner_prefix|>", "<|inner_suffix|>"),
+)
 
 
 def remove_reasoning_tags(text: str, tag_pairs: list[tuple[str, str]] = DEFAULT_REASONING_TAG_PAIRS) -> str:

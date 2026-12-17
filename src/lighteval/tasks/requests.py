@@ -114,6 +114,10 @@ class Doc:
         generation_size (int | None):
             Maximum number of tokens to generate for this instance.
 
+        thinking_generation_size (int | None):
+            Maximum number of answer tokens (after the reasoning) for thinking models; None to use
+            generation_size.
+
         stop_sequences (list[str] | None):
             List of strings that should stop generation when encountered.
             **Used for**: Controlled generation, preventing unwanted continuations.
@@ -209,6 +213,7 @@ class Doc:
 
     # Generation parameters
     generation_size: int | None = None  # number of tokens to generate for each sample
+    thinking_generation_size: int | None = None  # answer tokens of thinking models (None: generation_size)
     stop_sequences: list[str] | None = None
     use_logits: bool = False  # whether to use logits for the generation or not
     num_samples: int = 1  # number of samples to generate for each sample

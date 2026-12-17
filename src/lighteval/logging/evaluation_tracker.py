@@ -31,8 +31,9 @@ from enum import Enum
 from io import BytesIO
 from pathlib import Path
 
+import pyarrow as pa
 import torch
-from datasets import Dataset, load_dataset
+from datasets import Dataset, concatenate_datasets, load_dataset
 from datasets.utils.metadata import MetadataConfigs
 from huggingface_hub import DatasetCard, DatasetCardData, HfApi, HFSummaryWriter, hf_hub_url
 
@@ -56,6 +57,28 @@ try:
     from fsspec import url_to_fs
 except ImportError:
     from fsspec.core import url_to_fs
+
+
+DETAILS_CHUNK_SIZE = 16
+
+
+def details_to_dataset(rows: list[dict], chunk_size: int = DETAILS_CHUNK_SIZE) -> Dataset:
+    """Build the details dataset of a task.
+
+    A single Arrow chunk holds at most 2 GB of strings per column: tasks with very long generations
+    (e.g. live_code_bench with several samples per problem) overflow it ("ArrowInvalid: offset
+    overflow"). In that case the dataset is built from chunks of `chunk_size` rows, concatenated
+    without merging them into one chunk.
+    """
+    try:
+        return Dataset.from_list(rows)
+    except (pa.ArrowInvalid, pa.ArrowCapacityError) as e:
+        if len(rows) <= chunk_size:
+            raise
+        logger.warning(f"Building the details in chunks of {chunk_size} rows ({type(e).__name__}: {e})")
+        return concatenate_datasets(
+            [Dataset.from_list(rows[start : start + chunk_size]) for start in range(0, len(rows), chunk_size)]
+        )
 
 
 class EnhancedJSONEncoder(json.JSONEncoder):
@@ -269,7 +292,7 @@ class EvaluationTracker:
             for task_name, task_details in self.details_logger.details.items():
                 try:
                     # Create a dataset from the dictionary - we force cast to str to avoid formatting problems for nested objects
-                    dataset = Dataset.from_list([asdict(detail) for detail in task_details])
+                    dataset = details_to_dataset([asdict(detail) for detail in task_details])
 
                     # We don't keep 'id' around if it's there
                     column_names = dataset.column_names
@@ -280,7 +303,9 @@ class EvaluationTracker:
                     dataset = dataset.select_columns(sorted(column_names))
                     details_datasets[task_name] = dataset
                 except Exception as e:
-                    logger.error(f"Could not build the details dataset for task '{task_name}': {type(e).__name__}: {e}")
+                    logger.error(
+                        f"Could not build the details dataset for task '{task_name}': {type(e).__name__}: {e}"
+                    )
                     details_errors.append(f"{task_name}: {type(e).__name__}: {e}")
 
         if self.should_save_details:

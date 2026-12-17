@@ -45,6 +45,16 @@ from lighteval.utils.utils import ListLike, as_list
 logger = logging.getLogger(__name__)
 
 
+# Config keys added after task hashes were in use, with their default value. They are left out of the
+# task's "lite" string at that value, so that the task hashes (and the sample caches keyed on them) of
+# the tasks that do not set them stay the same.
+ADDED_LATER_DEFAULTS = {"thinking_generation_size": None}
+
+
+def _added_later_at_default(key: str, value) -> bool:
+    return key in ADDED_LATER_DEFAULTS and value == ADDED_LATER_DEFAULTS[key]
+
+
 @dataclass
 class LightevalTaskConfig:
     """Configuration dataclass for a LightevalTask.
@@ -67,6 +77,9 @@ class LightevalTaskConfig:
             Defaults to None (latest).
         hf_filter (Callable[[dict], bool] | None, optional): Filter function to
             apply to dataset items. Defaults to None.
+        hf_dataset_transform (Callable[[DatasetDict], DatasetDict] | None, optional): Function
+            applied to the loaded dataset (after `hf_filter`), returning the dataset to evaluate,
+            e.g. to derive evaluation splits that cannot be published. Defaults to None.
         hf_avail_splits (ListLike[str], optional): Available dataset splits.
             Defaults to ["train", "validation", "test"].
 
@@ -81,9 +94,14 @@ class LightevalTaskConfig:
     Generation Parameters:
         generation_size (int | None, optional): Maximum token length for generated
             text. Defaults to None.
+        thinking_generation_size (int | None, optional): Maximum token length of the answer
+            (after the reasoning) for thinking models, when it should differ from
+            `generation_size` (e.g. EuroEval, which lifts the answer limit of reasoning models).
+            Defaults to None (use `generation_size`).
         generation_grammar (TextGenerationInputGrammarType | None, optional): Grammar
-            for structured text generation. Only available for TGI and Inference
-            Endpoint models. Defaults to None.
+            for structured text generation. Only available for TGI, Inference
+            Endpoint and vLLM models (on vLLM, not applied to thinking models).
+            Defaults to None.
         stop_sequence (ListLike[str] | None, optional): Sequences that stop text
             generation. Defaults to None.
         num_samples (list[int] | None, optional): Number of samples to generate
@@ -119,6 +137,7 @@ class LightevalTaskConfig:
     # Additional hf dataset config
     hf_revision: str | None = None
     hf_filter: Callable[[dict], bool] | None = None
+    hf_dataset_transform: Callable[[DatasetDict], DatasetDict] | None = None
     hf_avail_splits: ListLike[str] = field(default_factory=lambda: ["train", "validation", "test"])
 
     # Splits
@@ -128,6 +147,7 @@ class LightevalTaskConfig:
 
     # Generation args
     generation_size: int | None = None
+    thinking_generation_size: int | None = None
     generation_grammar: TextGenerationInputGrammarType | None = None
     stop_sequence: ListLike[str] | None = None
     num_samples: list[int] | None = None
@@ -159,6 +179,7 @@ class LightevalTaskConfig:
             for extra in (
                 Metrics.generation_truncated.value,
                 Metrics.thinking_truncation.value,
+                Metrics.thinking_truncated_loop.value,
                 Metrics.generation_loop.value,
                 Metrics.thinking_loop.value,
             ):
@@ -183,7 +204,7 @@ class LightevalTaskConfig:
         values = []
 
         for k, v in asdict(self).items():
-            if lite and k in to_ignore:
+            if lite and (k in to_ignore or _added_later_at_default(k, v)):
                 continue
             if k == "metrics":
                 for ix, metrics in enumerate(v):
@@ -237,6 +258,7 @@ class LightevalTask:
         self.dataset_config_name = config.hf_subset
         self.dataset_revision = config.hf_revision
         self.dataset_filter = config.hf_filter
+        self.dataset_transform = config.hf_dataset_transform
         self.dataset: DatasetDict | None = None  # Delayed download
         self.evaluation_split = as_list(config.evaluation_splits)
         self._docs = None
@@ -257,6 +279,7 @@ class LightevalTask:
 
         # generation parameters
         self.generation_size = config.generation_size
+        self.thinking_generation_size = config.thinking_generation_size
         self.generation_grammar = config.generation_grammar
         self.stop_sequence = config.stop_sequence
 
@@ -335,6 +358,7 @@ class LightevalTask:
                 # Transfer task-level generation parameters to the document
                 doc.generation_grammar = self.generation_grammar
                 doc.generation_size = self.generation_size
+                doc.thinking_generation_size = self.thinking_generation_size
                 doc.stop_sequences = self.stop_sequence
 
                 docs.append(doc)
@@ -413,11 +437,21 @@ class LightevalTask:
         for doc in eval_docs[:n_samples]:
             num_fewshots = self.dataset_config.num_fewshots
             doc.task_name = self.full_name
-            doc.fewshot_samples = self.fewshot_sampler.sample_fewshot_examples(
-                num_fewshots, 0, formatted_doc=doc, sampler=rnd
-            )
+            if (doc.specific or {}).get("fixed_fewshot_samples"):
+                # The prompt function chose this doc's few-shot examples itself (e.g. a different set
+                # for each evaluation run of a benchmark that averages several runs).
+                if len(doc.fewshot_samples) != num_fewshots:
+                    raise ValueError(
+                        f"Task {self.name} provides {len(doc.fewshot_samples)} few-shot examples per sample, "
+                        f"but {num_fewshots} were requested: use {len(doc.fewshot_samples)} in the task string."
+                    )
+            else:
+                doc.fewshot_samples = self.fewshot_sampler.sample_fewshot_examples(
+                    num_fewshots, 0, formatted_doc=doc, sampler=rnd
+                )
             doc.sampling_methods.extend(self.sampling_methods)
             doc.generation_size = self.generation_size
+            doc.thinking_generation_size = self.thinking_generation_size
             doc.use_logits = True
             doc.stop_sequences = self.stop_sequence
             doc.num_samples = max(self.num_samples)
@@ -488,6 +522,9 @@ class LightevalTask:
 
         if task.dataset_filter is not None:
             dataset = dataset.filter(task.dataset_filter)
+
+        if task.dataset_transform is not None:
+            dataset = task.dataset_transform(dataset)
 
         # It returns DatasetDict because we don't specify a split
         return dataset  # type: ignore

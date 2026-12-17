@@ -21,7 +21,14 @@
 # SOFTWARE.
 
 
-from pydantic import BaseModel, NonNegativeFloat, NonNegativeInt
+from pydantic import BaseModel, NonNegativeFloat, NonNegativeInt, PositiveInt
+
+
+# Generation parameters that only drive lighteval's two-phase thinking generation
+# (lighteval.models.thinking): never forwarded to a backend's sampling parameters.
+TWO_PHASE_ONLY_PARAMETERS = frozenset(
+    {"thinking_budget", "loop_stop_interval", "loop_stop_confirmations", "loop_stop_chunk_size"}
+)
 
 
 class GenerationParameters(BaseModel, extra="forbid"):
@@ -41,6 +48,16 @@ class GenerationParameters(BaseModel, extra="forbid"):
     # </think>). When set, max_new_tokens counts *only* the answer emitted after </think>, so the
     # reasoning does not eat into the answer budget. See lighteval.models.thinking.two_phase_generate.
     thinking_budget: NonNegativeInt | None = None  # vllm, transformers, sglang
+
+    # For thinking models only: stop a reasoning that loops (see lighteval.models.loop_stop). The
+    # reasoning is checked every `loop_stop_interval` tokens (default 1000; 0 disables loop stopping)
+    # and closed after `loop_stop_confirmations` consecutive loop detections (default 3), then the
+    # answer is generated as for a reasoning that hit its budget. vLLM checks during generation;
+    # Transformers and SGLang generate the reasoning in chunks of `loop_stop_chunk_size` tokens
+    # (default 4000) and check after each chunk.
+    loop_stop_interval: NonNegativeInt | None = None  # vllm, transformers, sglang
+    loop_stop_confirmations: PositiveInt | None = None  # vllm, transformers, sglang
+    loop_stop_chunk_size: PositiveInt | None = None  # transformers, sglang
 
     seed: NonNegativeInt | None = None  # vllm, tgi, litellm
     stop_tokens: list[str] | None = None  # vllm, transformers, tgi, litellm, sglang
@@ -160,8 +177,8 @@ class GenerationParameters(BaseModel, extra="forbid"):
             "stop_tokens": "stop",
         }
 
-        # thinking_budget drives two-phase generation; it is not a sampling field, so exclude it here.
-        excluded = {"thinking_budget"}
+        # Two-phase thinking settings are not sampling fields, so exclude them here.
+        excluded = TWO_PHASE_ONLY_PARAMETERS
 
         # Task specific sampling params to set in model: n, best_of, use_beam_search
         # Generation specific params to set in model: logprobs, prompt_logprobs
@@ -184,8 +201,8 @@ class GenerationParameters(BaseModel, extra="forbid"):
         """
         # Task specific sampling params to set in model: n, best_of, use_beam_search
         # Generation specific params to set in model: logprobs, prompt_logprobs
-        # thinking_budget drives two-phase generation; it is not a sampling field, so exclude it here.
-        return {k: v for k, v in self.model_dump().items() if v is not None and k != "thinking_budget"}
+        # Two-phase thinking settings are not sampling fields, so exclude them here.
+        return {k: v for k, v in self.model_dump().items() if v is not None and k not in TWO_PHASE_ONLY_PARAMETERS}
 
     def to_transformers_dict(self) -> dict:
         """Selects relevant generation and sampling parameters for transformers models.
