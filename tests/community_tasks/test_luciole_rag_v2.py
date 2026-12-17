@@ -653,3 +653,15 @@ def test_every_judge_metric_carries_the_judge_name():
         *luciole_rag.luciole_rag_refusal_judge.metric_name,
     ]
     assert len(names) == len(M) and all(n.endswith(f"_{luciole_rag.JUDGE_ID}") for n in names)
+
+
+@pytest.mark.parametrize(
+    ("final_text", "expected"),
+    [
+        (["Paris."], "Paris."),
+        (["<think>cut by the budget"], ""),
+        ([], ""),
+    ],
+)
+def test_final_answer_drops_an_unclosed_trace(final_text, expected):
+    assert luciole_rag.final_answer(SimpleNamespace(final_text=final_text)) == expected

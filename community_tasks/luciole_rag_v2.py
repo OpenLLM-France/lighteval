@@ -130,8 +130,8 @@ sentence-long golds that the response paraphrases correctly and only the quote
 states verbatim. Read answer_em as "the response contains the gold", quotes
 included, and use the factual judge for correctness.
 
-Responses are stripped of ``<think>`` reasoning traces before scoring; see
-``strip_reasoning``.
+Metrics and judges read the final answer only: lighteval's ``final_text``,
+without the reasoning trace; see ``final_answer``.
 
 Protocol version
 ----------------
@@ -172,8 +172,6 @@ Read from the environment when the module is imported, except the row count:
 
 - ``LUCIOLE_RAG_SHUFFLE_CHUNKS`` (default 1): deterministic per-row shuffle
   of the chunk order.
-- ``LUCIOLE_RAG_STRIP_REASONING`` (default 1): strip ``<think>`` traces
-  before scoring.
 - ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset from this repo
   or directory (the builder's ``--output``), unpinned, instead of the
   published build.
@@ -274,7 +272,7 @@ from lighteval.metrics.utils.metric_utils import SampleLevelMetricGrouping
 from lighteval.metrics.utils.stderr import mean_stderr
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
 from lighteval.tasks.requests import Doc, SamplingMethod
-from lighteval.utils.utils import strip_reasoning as strip_reasoning_tags
+from lighteval.utils.utils import strip_reasoning
 
 
 logger = logging.getLogger(__name__)
@@ -357,22 +355,15 @@ def _normalize_spaces(text: str) -> str:
     return " ".join(text.lower().split())
 
 
-# Reasoning models emit a <think>...</think> trace before their answer. Metrics
-# and judges must see the answer only: the trace routinely restates the gold
-# string and rehearses refusal wording, which inflates EM and skews refusal
-# detection. Disable with LUCIOLE_RAG_STRIP_REASONING=0.
-STRIP_REASONING = os.getenv("LUCIOLE_RAG_STRIP_REASONING", "1").strip().lower() in ("1", "true", "yes", "on")
-
-
-def strip_reasoning(text: str) -> str:
-    """Drop ``<think>`` traces, keeping only the final answer. A trace left
-    unclosed (generation budget spent mid-reasoning) strips to an empty string,
-    the honest score for a sample that never produced an answer. No-op on
-    responses without ``<think>`` tags.
+def final_answer(model_response) -> str:
+    """The answer metrics and judges read: lighteval's ``final_text``, from
+    which the pipeline removed complete reasoning blocks. A trace left
+    unclosed (the budget ran out mid-reasoning, on a model generating in a
+    single phase) gives an empty answer, the honest score for a sample that
+    never produced one.
     """
-    if not text or not STRIP_REASONING:
-        return text
-    return strip_reasoning_tags(text, unclosed="drop", ignore_case=True, replacement=" ")
+    text = model_response.final_text[0] if model_response.final_text else ""
+    return strip_reasoning(text, unclosed="drop", ignore_case=True, replacement=" ")
 
 
 _NORMALIZED_REFUSAL_PHRASES = tuple(
@@ -681,7 +672,7 @@ def _extract_json(text: str) -> dict:
         before, after = text[: ends[-1].start()], text[ends[-1].end() :]
         opens_with_verdict = re.match(rf"\s*(?:```(?:json)?\s*)?{re.escape(prefix)}\d+__", before)
         text = before if prefix not in after and opens_with_verdict else after
-    text = strip_reasoning_tags(text, unclosed="drop", ignore_case=True)
+    text = strip_reasoning(text, unclosed="drop", ignore_case=True)
     for placeholder, obj in objects.items():
         text = text.replace(placeholder, obj)
     try:
@@ -1065,7 +1056,7 @@ class LucioleRagSampleMetrics(SampleLevelComputation):
         is_unanswerable = bool(spec.get("is_unanswerable", False))
         reference_answer = spec.get("reference_answer", "") or ""
 
-        response_text = strip_reasoning(model_response.final_text[0] if model_response.final_text else "")
+        response_text = final_answer(model_response)
         refused = detect_refusal(response_text)
 
         if is_unanswerable:
@@ -1402,7 +1393,7 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
                 continue
             keep_idx.append(i)
             questions.append(doc.query)
-            answers.append(strip_reasoning(responses[i].final_text[0] if responses[i].final_text else ""))
+            answers.append(final_answer(responses[i]))
             golds.append(spec.get("reference_answer", "") or "")
             sf_lists.append(list(spec.get("supporting_facts_titles", []) or []))
             contexts.append(spec.get("context", "") or "")
@@ -1549,7 +1540,7 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
             if not spec.get("is_unanswerable", False):
                 scored[i] = None  # judge refusal only where a refusal is expected
                 continue
-            answer = strip_reasoning(responses[i].final_text[0] if responses[i].final_text else "")
+            answer = final_answer(responses[i])
             if not answer.strip():
                 # Nothing was produced (empty generation, or a <think> trace that
                 # ran out of budget): no refusal. Leaving these rows out let the
