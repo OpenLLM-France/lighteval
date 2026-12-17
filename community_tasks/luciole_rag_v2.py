@@ -163,16 +163,13 @@ Version 2 changes, compared with version 1:
 
 Scores are not directly comparable across versions; rerun both models under
 the same protocol/settings.
-Generation budget, judge model/backend and reasoning stripping
-must also be held fixed when comparing runs.
+The judge must also be held fixed when comparing runs (its name is in the
+judge metric names).
 
 Settings
 --------
 Read from the environment when the module is imported, except the row count:
 
-- ``LUCIOLE_RAG_GENERATION_SIZE`` (default 2048): max new tokens per response.
-  With lighteval's two-phase thinking generation it bounds the answer only,
-  the reasoning trace having its own ``thinking_budget``.
 - ``LUCIOLE_RAG_SHUFFLE_CHUNKS`` (default 1): deterministic per-row shuffle
   of the chunk order.
 - ``LUCIOLE_RAG_STRIP_REASONING`` (default 1): strip ``<think>`` traces
@@ -186,7 +183,10 @@ Read from the environment when the module is imported, except the row count:
 - Row count: lighteval's ``--max-samples N``. lighteval shuffles the rows
   with seed 42 and keeps the first N, so a given N always picks the same rows.
 
-Not configurable: the fuzzy-EM threshold (0.80). The share and construction
+Not configurable: the answer budget (``GENERATION_SIZE``, 2048 tokens; with
+lighteval's two-phase thinking generation it bounds the answer only, the
+reasoning having its own ``thinking_budget``) and the fuzzy-EM threshold
+(0.80). The share and construction
 of the synthetic unanswerables are fixed by the dataset revision; see the
 builder's ``manifest.json``.
 
@@ -1682,10 +1682,8 @@ _RAG_METRICS = {
 }
 
 
-# Max new tokens per generation. 2048 fits instruct models; reasoning models
-# spend it on the <think> trace and end truncated (54% of samples on
-# Luciole-1B-Thinking-DPO at 2048, 8% at 8192), so raise it for them.
-GENERATION_SIZE = int(os.getenv("LUCIOLE_RAG_GENERATION_SIZE", "2048"))
+# Max new tokens of the answer.
+GENERATION_SIZE = 2048
 
 
 def _dataset_source(subset: str) -> tuple[str, str, str | None]:
