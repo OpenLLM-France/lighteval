@@ -665,3 +665,12 @@ def test_every_judge_metric_carries_the_judge_name():
 )
 def test_final_answer_drops_an_unclosed_trace(final_text, expected):
     assert luciole_rag.final_answer(SimpleNamespace(final_text=final_text)) == expected
+
+
+def test_another_build_runs_under_dev_task_names(monkeypatch):
+    monkeypatch.setattr(luciole_rag, "HF_REPO", "/builds/luciole_rag_eval")
+    task = luciole_rag._make_task("tatqa", "generic")
+    assert task.name == "luciole_rag_v2_dev:tatqa_generic"
+    assert (task.hf_repo, task.hf_revision) == ("/builds/luciole_rag_eval", None)
+    monkeypatch.setattr(luciole_rag, "HF_REPO", None)
+    assert luciole_rag._make_task("tatqa").name == "luciole_rag_v2:tatqa"

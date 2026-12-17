@@ -172,8 +172,10 @@ Read from the environment when the module is imported, except the row count:
 
 - ``LUCIOLE_RAG_SHUFFLE_CHUNKS`` (default 1): deterministic per-row shuffle
   of the chunk order.
-- ``LUCIOLE_RAG_HF_REPO`` (default unset): read every subset from this repo
-  or directory (the builder's ``--output``), unpinned, instead of the
+- ``LUCIOLE_RAG_HF_REPO`` (default unset), to check a new build: read every
+  subset from this repo or directory (the builder's ``--output``), unpinned,
+  instead of the published build. The tasks are then named
+  ``luciole_rag_v2_dev:*``, so that their results never mix with those of the
   published build.
 - ``LUCIOLE_RAG_USE_JUDGE`` (default unset: judge on the ``_generic``
   variants only) and the judge variables: see Judge. The ``<subset>_generic``
@@ -1614,7 +1616,8 @@ luciole_rag_refusal_judge = SampleLevelMetricGrouping(
 # private repo because openrag_bench holds non-commercial chunks.
 BENCH_REPO = "OpenLLM-France/Luciole_RAG_bench"
 _BENCH_REVISION = "140c017c963d9bb125e2e1702a46928256013696"
-# Reads every subset from another build instead, unpinned, e.g. a local one.
+# Reads every subset from another build instead, unpinned, e.g. a local one,
+# under other task names (see _task_prefix).
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
 
 # Language of each subset's questions: it picks the imposed refusal phrase of
@@ -1701,11 +1704,18 @@ def _subset_prompt(subset: str, refusal_rule: str = "strict"):
     return prompt
 
 
+def _task_prefix() -> str:
+    """``luciole_rag_v2``, or ``luciole_rag_v2_dev`` on a build other than the
+    published one (``LUCIOLE_RAG_HF_REPO``), whose scores are not the benchmark's.
+    """
+    return "luciole_rag_v2_dev" if HF_REPO else "luciole_rag_v2"
+
+
 def _make_task(subset: str, refusal_rule: str = "strict") -> LightevalTaskConfig:
     evaluation_split = DATASET_EVAL_SPLITS.get(subset, "test")
     repo, config, revision = _dataset_source(subset)
     return LightevalTaskConfig(
-        name=f"luciole_rag_v2:{subset}" + ("" if refusal_rule == "strict" else f"_{refusal_rule}"),
+        name=f"{_task_prefix()}:{subset}" + ("" if refusal_rule == "strict" else f"_{refusal_rule}"),
         prompt_function=_subset_prompt(subset, refusal_rule),
         suite=["community"],
         hf_repo=repo,
