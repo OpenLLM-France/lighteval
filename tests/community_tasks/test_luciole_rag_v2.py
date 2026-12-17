@@ -33,6 +33,9 @@ from community_tasks import luciole_rag_v2 as luciole_rag
 from lighteval.utils.utils import as_list
 
 
+M = luciole_rag.JUDGE_METRIC_NAMES
+
+
 @pytest.mark.parametrize(
     ("response", "expected"),
     [
@@ -205,13 +208,13 @@ def test_refusal_judge_counts_empty_outputs_and_reports_coverage():
     responses = [SimpleNamespace(final_text=[t]) for t in texts]
     results = judge.compute(responses, docs)
     assert asked == ["I decline.", "garbled"]
-    assert [r["refusal_judge_recall"] for r in results] == [1.0, 0.0, None, None]
-    assert [r["refusal_judge_coverage"] for r in results] == [1.0, 1.0, 0.0, None]
+    assert [r[M["refusal_judge_recall"]] for r in results] == [1.0, 0.0, None, None]
+    assert [r[M["refusal_judge_coverage"]] for r in results] == [1.0, 1.0, 0.0, None]
 
 
 def test_factual_judge_thresholds_are_named_by_their_bound():
     names = luciole_rag.luciole_rag_factual_judge.metric_name
-    assert "factual_judge_accuracy_ge_4" in names and not any("gt_" in n for n in names)
+    assert M["factual_judge_accuracy_ge_4"] in names and not any("gt_" in n for n in names)
 
 
 def test_factual_parser_drops_a_verdict_with_neither_score_nor_flag():
@@ -301,9 +304,9 @@ def test_false_refusal_and_refusal_recall_keep_false_as_zero():
     factual = factual_metric.compute([response], [answerable_doc])[0]
     refusal = refusal_metric.compute([response], [unanswerable_doc])[0]
 
-    assert factual["factual_judge_accuracy_ge_5"] == 0.0
-    assert factual["false_refusal_judge"] == 0.0
-    assert refusal["refusal_judge_recall"] == 0.0
+    assert factual[M["factual_judge_accuracy_ge_5"]] == 0.0
+    assert factual[M["false_refusal_judge"]] == 0.0
+    assert refusal[M["refusal_judge_recall"]] == 0.0
     assert luciole_rag._nanmean_skip_none_with_stderr("metric")([None, 0.0])["metric"] == 0.0
 
 
@@ -592,9 +595,9 @@ def test_refusal_judge_f1_counts_the_corpus():
     # 2 correct refusals, 2 false refusals, 1 missed refusal: F1 = 4/7.
     outcomes = ["tp", "tp", "fp", "fp", "fn", "tn", None]
     result = luciole_rag._refusal_judge_f1_aggregate(outcomes)
-    assert result["refusal_judge_f1"] == pytest.approx(4 / 7)
-    assert "refusal_judge_f1_stderr" in result
-    assert math.isnan(luciole_rag._refusal_judge_f1_aggregate(["tn", None])["refusal_judge_f1"])
+    assert result[M["refusal_judge_f1"]] == pytest.approx(4 / 7)
+    assert f"{M['refusal_judge_f1']}_stderr" in result
+    assert math.isnan(luciole_rag._refusal_judge_f1_aggregate(["tn", None])[M["refusal_judge_f1"]])
 
 
 def test_both_judges_feed_refusal_precision_and_f1():
@@ -620,11 +623,33 @@ def test_both_judges_feed_refusal_precision_and_f1():
     docs = [SimpleNamespace(query="q", specific={"is_unanswerable": u, "reference_answer": "Paris"}) for u, _ in rows]
     responses = [SimpleNamespace(final_text=[text]) for _, text in rows]
     outputs = apply_metric(responses, docs, metrics)
-    assert [o.get("refusal_judge_f1") for o in outputs] == ["tn", "fp", "tp", "tp", "fn", None]
+    assert [o.get(M["refusal_judge_f1"]) for o in outputs] == ["tn", "fp", "tp", "tp", "fn", None]
     aggregation = {}
     for metric in metrics:
         aggregation |= metric.corpus_level_fn
-    precision = aggregation["refusal_judge_precision"]([o.get("refusal_judge_precision") for o in outputs])
-    f1 = aggregation["refusal_judge_f1"]([o.get("refusal_judge_f1") for o in outputs])
-    assert precision["refusal_judge_precision"] == pytest.approx(2 / 3)
-    assert f1["refusal_judge_f1"] == pytest.approx(4 / 6)  # 2 TP, 1 FP, 1 FN
+    precision = aggregation[M["refusal_judge_precision"]]([o.get(M["refusal_judge_precision"]) for o in outputs])
+    f1 = aggregation[M["refusal_judge_f1"]]([o.get(M["refusal_judge_f1"]) for o in outputs])
+    assert precision[M["refusal_judge_precision"]] == pytest.approx(2 / 3)
+    assert f1[M["refusal_judge_f1"]] == pytest.approx(4 / 6)  # 2 TP, 1 FP, 1 FN
+
+
+@pytest.mark.parametrize(
+    ("model", "thinking", "expected"),
+    [
+        ("Qwen/Qwen3-32B", "0", "qwen3_32b"),
+        ("Qwen/Qwen3-32B", "1", "qwen3_32b_think"),
+        ("Qwen/Qwen3-32B", "", "qwen3_32b"),
+        ("openai/Mistral-Small-3.1-24B-Instruct-2503", "0", "mistral_small_3_1_24b_instruct_2503"),
+        ("/weights/judge/", "0", "judge"),
+    ],
+)
+def test_judge_id_names_the_model_and_thinking(model, thinking, expected):
+    assert luciole_rag._judge_id(model, thinking) == expected
+
+
+def test_every_judge_metric_carries_the_judge_name():
+    names = [
+        *luciole_rag.luciole_rag_factual_judge.metric_name,
+        *luciole_rag.luciole_rag_refusal_judge.metric_name,
+    ]
+    assert len(names) == len(M) and all(n.endswith(f"_{luciole_rag.JUDGE_ID}") for n in names)

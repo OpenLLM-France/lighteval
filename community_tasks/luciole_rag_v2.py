@@ -221,7 +221,10 @@ default judge is
 ``Qwen/Qwen3-32B`` with thinking disabled, loaded in-process by the ``vllm``
 backend, so that every launch gives the same scores without settings: the
 model (``LLM_MODEL``), the backend (``LUCIOLE_RAG_JUDGE_BACKEND``) and the
-thinking mode (``LUCIOLE_RAG_JUDGE_ENABLE_THINKING``) can be changed. For a
+thinking mode (``LUCIOLE_RAG_JUDGE_ENABLE_THINKING``) can be changed. The
+judge metrics carry the judge's name (``JUDGE_ID``): with the default judge,
+``factual_judge_accuracy_ge_4_qwen3_32b``, ``refusal_judge_f1_qwen3_32b``...;
+a judge that thinks adds ``_think``. For a
 remote OpenAI-compatible endpoint set ``LUCIOLE_RAG_JUDGE_BACKEND=litellm``,
 ``LLM_API_URL``, ``OPENAI_API_KEY`` and ``LLM_MODEL`` (with the ``openai/``
 prefix). A remote judge that reasons before its JSON verdict needs a larger
@@ -1000,13 +1003,13 @@ def _refusal_judge_f1_aggregate(values) -> dict[str, float]:
     """Corpus F1 of the judged refusals, with a bootstrap stderr (fixed seed)."""
     outcomes = [v for v in values if v in _REFUSAL_OUTCOMES]
     f1 = _refusal_f1(outcomes)
-    result = {"refusal_judge_f1": f1}
+    result = {_M["refusal_judge_f1"]: f1}
     if len(outcomes) > 1 and not np.isnan(f1):
         rng = np.random.default_rng(0)
         samples = [
             _refusal_f1([outcomes[i] for i in rng.integers(0, len(outcomes), len(outcomes))]) for _ in range(200)
         ]
-        result["refusal_judge_f1_stderr"] = float(np.nanstd(samples))
+        result[f"{_M['refusal_judge_f1']}_stderr"] = float(np.nanstd(samples))
     return result
 
 
@@ -1269,6 +1272,36 @@ _VLLM_JUDGE_OPTIONS = {
 }
 
 
+_TRUTHY = ("1", "true", "yes", "on")
+
+
+def _judge_id(model: str, thinking: str) -> str:
+    """Name of the judge in its metric names: the model's last path part, then
+    ``_think`` when thinking is turned on.
+    """
+    name = re.sub(r"[^a-z0-9]+", "_", model.rstrip("/").split("/")[-1].lower()).strip("_")
+    return name + ("_think" if thinking in _TRUTHY else "")
+
+
+# The judge metrics carry the judge's name, as safety.py's do
+# (safety_rate_llama_guard): runs with another judge never share a metric name.
+# Default judge: "factual_judge_accuracy_ge_4_qwen3_32b".
+JUDGE_ID = _judge_id(_DEFAULT_JUDGE_MODEL, _ENABLE_THINKING)
+JUDGE_METRIC_NAMES = {
+    base: f"{base}_{JUDGE_ID}"
+    for base in (
+        "factual_judge_accuracy_ge_5",
+        "factual_judge_accuracy_ge_4",
+        "false_refusal_judge",
+        "refusal_judge_recall",
+        "refusal_judge_coverage",
+        "refusal_judge_precision",
+        "refusal_judge_f1",
+    )
+}
+_M = JUDGE_METRIC_NAMES
+
+
 # A local judge thinks unless told not to: give it room for its trace, or the
 # verdict is cut and the row dropped. LUCIOLE_RAG_JUDGE_MAX_TOKENS overrides.
 _REASONING_JUDGE_MAX_TOKENS = 6000
@@ -1393,22 +1426,22 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
             if parsed is None:  # unanswerable row (skipped) or judge parse failure
                 results.append(
                     {
-                        "factual_judge_accuracy_ge_5": None,
-                        "factual_judge_accuracy_ge_4": None,
-                        "false_refusal_judge": None,
+                        _M["factual_judge_accuracy_ge_5"]: None,
+                        _M["factual_judge_accuracy_ge_4"]: None,
+                        _M["false_refusal_judge"]: None,
                     }
                 )
                 continue
             score = parsed["score"]
             results.append(
                 {
-                    "factual_judge_accuracy_ge_5": 1.0 if score >= 5 else 0.0,
-                    "factual_judge_accuracy_ge_4": 1.0 if score >= 4 else 0.0,
-                    "false_refusal_judge": 1.0 if parsed["refused"] else 0.0,
+                    _M["factual_judge_accuracy_ge_5"]: 1.0 if score >= 5 else 0.0,
+                    _M["factual_judge_accuracy_ge_4"]: 1.0 if score >= 4 else 0.0,
+                    _M["false_refusal_judge"]: 1.0 if parsed["refused"] else 0.0,
                     # Answerable row: a refusal is a false positive. Written only
                     # here, so the refusal judge's rows are not overwritten.
-                    "refusal_judge_precision": 0.0 if parsed["refused"] else None,
-                    "refusal_judge_f1": "fp" if parsed["refused"] else "tn",
+                    _M["refusal_judge_precision"]: 0.0 if parsed["refused"] else None,
+                    _M["refusal_judge_f1"]: "fp" if parsed["refused"] else "tn",
                 }
             )
 
@@ -1416,16 +1449,16 @@ class LucioleRagFactualJudge(_OfflineCapableJudge):
 
 
 luciole_rag_factual_judge = SampleLevelMetricGrouping(
-    metric_name=["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"],
+    metric_name=[_M["factual_judge_accuracy_ge_5"], _M["factual_judge_accuracy_ge_4"], _M["false_refusal_judge"]],
     higher_is_better={
-        "factual_judge_accuracy_ge_5": True,
-        "factual_judge_accuracy_ge_4": True,
-        "false_refusal_judge": False,
+        _M["factual_judge_accuracy_ge_5"]: True,
+        _M["factual_judge_accuracy_ge_4"]: True,
+        _M["false_refusal_judge"]: False,
     },
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagFactualJudge(),
     corpus_level_fn=_rag_corpus_aggregators(
-        ["factual_judge_accuracy_ge_5", "factual_judge_accuracy_ge_4", "false_refusal_judge"]
+        [_M["factual_judge_accuracy_ge_5"], _M["factual_judge_accuracy_ge_4"], _M["false_refusal_judge"]]
     ),
     batched_compute=True,
 )
@@ -1542,17 +1575,17 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
         for i, doc in enumerate(docs):
             refused = scored[i]
             if not (doc.specific or {}).get("is_unanswerable", False):
-                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": None})
+                results.append({_M["refusal_judge_recall"]: None, _M["refusal_judge_coverage"]: None})
             elif refused is None:  # unreadable verdict
-                results.append({"refusal_judge_recall": None, "refusal_judge_coverage": 0.0})
+                results.append({_M["refusal_judge_recall"]: None, _M["refusal_judge_coverage"]: 0.0})
             else:
                 results.append(
                     {
-                        "refusal_judge_recall": 1.0 if refused else 0.0,
-                        "refusal_judge_coverage": 1.0,
+                        _M["refusal_judge_recall"]: 1.0 if refused else 0.0,
+                        _M["refusal_judge_coverage"]: 1.0,
                         # Unanswerable row: written only here (see the factual judge).
-                        "refusal_judge_precision": 1.0 if refused else None,
-                        "refusal_judge_f1": "tp" if refused else "fn",
+                        _M["refusal_judge_precision"]: 1.0 if refused else None,
+                        _M["refusal_judge_f1"]: "tp" if refused else "fn",
                     }
                 )
         return results
@@ -1561,19 +1594,24 @@ class LucioleRagRefusalJudge(_OfflineCapableJudge):
 # refusal_judge_precision and refusal_judge_f1 also take the factual judge's
 # rows: declared here, written by both judges.
 luciole_rag_refusal_judge = SampleLevelMetricGrouping(
-    metric_name=["refusal_judge_recall", "refusal_judge_coverage", "refusal_judge_precision", "refusal_judge_f1"],
+    metric_name=[
+        _M["refusal_judge_recall"],
+        _M["refusal_judge_coverage"],
+        _M["refusal_judge_precision"],
+        _M["refusal_judge_f1"],
+    ],
     higher_is_better={
-        "refusal_judge_recall": True,
-        "refusal_judge_coverage": True,
-        "refusal_judge_precision": True,
-        "refusal_judge_f1": True,
+        _M["refusal_judge_recall"]: True,
+        _M["refusal_judge_coverage"]: True,
+        _M["refusal_judge_precision"]: True,
+        _M["refusal_judge_f1"]: True,
     },
     category=SamplingMethod.GENERATIVE,
     sample_level_fn=LucioleRagRefusalJudge(),
     corpus_level_fn=_rag_corpus_aggregators(
-        ["refusal_judge_recall", "refusal_judge_coverage", "refusal_judge_precision"]
+        [_M["refusal_judge_recall"], _M["refusal_judge_coverage"], _M["refusal_judge_precision"]]
     )
-    | {"refusal_judge_f1": _refusal_judge_f1_aggregate},
+    | {_M["refusal_judge_f1"]: _refusal_judge_f1_aggregate},
     batched_compute=True,
 )
 
