@@ -51,9 +51,9 @@ One ``luciole_rag_v2:<subset>`` task per subset (``hotpotqa``,
 ``hotpot_native_french``, ``tatqa``, ``openrag_bench``).
 All subsets are read from the private ``OpenLLM-France/Luciole_RAG_bench``
 (needs a Hugging Face token with access to the organization), built by
-``community_tasks/build_luciole_rag_eval.py`` from the source rows in
-``SOURCE_DATASETS``. ``openrag_bench`` is the ``reranked_gold`` split of
-OpenRAG Bench (``luciole`` config of the private
+``evaluation/luciole_rag_bench/build_luciole_rag_eval.py`` of
+OpenLLM-France/Luciole-Training. ``openrag_bench`` is the ``reranked_gold``
+split of OpenRAG Bench (``luciole`` config of the private
 ``OpenLLM-France/OpenRAG-Bench``); its 83 natural unanswerables come on top
 of the synthetic ones. Each subset also has a
 ``luciole_rag_v2:<subset>_generic`` variant whose refusal rule asks to say that
@@ -63,8 +63,7 @@ refuse apart from obeying the phrase, so it has no ``refusal_format_*``
 metrics and measures refusals only with the judge.
 
 Synthetic unanswerables come with the dataset: about half of the answerable
-rows of each split were turned into unanswerables by
-``community_tasks/build_luciole_rag_eval.py``, which removes their supporting
+rows of each split were turned into unanswerables by the builder, which removes their supporting
 chunks, replaces each one by a non-supporting chunk of another row of the
 same split, related to the question and of similar length (so that neither
 the chunk count nor the context length gives the clone away), then has two
@@ -898,7 +897,7 @@ def luciole_rag_prompt(
     if "synthetic_unanswerable" not in line:
         raise ValueError(
             f"luciole_rag_prompt: row {row_id!r} has no synthetic_unanswerable column: read the "
-            f"output of community_tasks/build_luciole_rag_eval.py ({BENCH_REPO}), not the source rows"
+            f"output of build_luciole_rag_eval.py (Luciole-Training, {BENCH_REPO}), not the source rows"
         )
     if len(retrieved) != len(titles):
         raise ValueError(
@@ -1579,28 +1578,10 @@ luciole_rag_refusal_judge = SampleLevelMetricGrouping(
 # ── task configs ───────────────────────────────────────────────────
 
 
-_ORG_REPO = "OpenLLM-France/Luciole_RAG_unformatted"
-_PERSONAL_REPO = "Mvanypersele/luciole_RAG"
-# Dataset commits read, so that a later update of a dataset cannot change the
-# scores under the same task version.
-_ORG_REVISION = "d14e8a535a963a2910f5ca59b23845924a1b4734"
-_PERSONAL_REVISION = "5c051d70aee38aceb590404dd85bfffc986d9d17"
-# Source rows build_luciole_rag_eval.py reads: (repo, config, revision). The
-# subsets in Luciole_RAG_unformatted are byte-identical copies of the personal
-# repo's; hotpot_native_french is not published there. openrag_bench mixes
-# licenses, some non-commercial, so it lives in the private OpenRAG-Bench repo,
-# pinned to the commit that added required_index.
-SOURCE_DATASETS = {
-    "hotpotqa": (_ORG_REPO, "hotpotqa", _ORG_REVISION),
-    "hotpot_native_french": (_PERSONAL_REPO, "hotpot_native_french", _PERSONAL_REVISION),
-    "tatqa": (_ORG_REPO, "tatqa", _ORG_REVISION),
-    "openrag_bench": ("OpenLLM-France/OpenRAG-Bench", "luciole", "cc59ec2478ea051eb519b2d73cb30706ad3be11f"),
-}
 # Rows the task reads: the builder's output, one config per subset, in a
 # private repo because openrag_bench holds non-commercial chunks.
 BENCH_REPO = "OpenLLM-France/Luciole_RAG_bench"
 _BENCH_REVISION = "140c017c963d9bb125e2e1702a46928256013696"
-DATASET_SOURCES = {subset: (BENCH_REPO, subset, _BENCH_REVISION) for subset in SOURCE_DATASETS}
 # Reads every subset from another build instead, unpinned, e.g. a local one.
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
 
@@ -1619,6 +1600,7 @@ DATASET_SUBSETS = [
     "tatqa",
     "openrag_bench",
 ]
+DATASET_SOURCES = {subset: (BENCH_REPO, subset, _BENCH_REVISION) for subset in DATASET_SUBSETS}
 
 # Per-subset evaluation split: the one split Luciole_RAG_bench publishes.
 DATASET_EVAL_SPLITS = {
