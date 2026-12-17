@@ -439,12 +439,20 @@ class JudgeLM:
         responses = judge_function(prompts)
         scores = [self.process_judge_response(response) for response in responses]
 
-        # clean up the vllm pipeline and free up memory, unless the engine is shared
-        if self.pipe is not None and self.backend == "vllm" and not self.backend_options.share_engine:
-            _shutdown_vllm_engine(self.pipe)
-            self.pipe = None
-
+        self.release_engine()
         return scores, prompts, responses
+
+    def release_engine(self) -> None:
+        """Free the GPU memory of the vLLM judge engine; the next call loads it again.
+
+        Dropping the reference is not enough: the V1 engine keeps its memory until its core
+        is shut down. Judges that drive ``self.pipe`` themselves call this after their batch.
+        An engine shared between judges (``share_engine``) is kept for them.
+        """
+        if self.pipe is None or self.backend != "vllm" or getattr(self.backend_options, "share_engine", False):
+            return
+        _shutdown_vllm_engine(self.pipe)
+        self.pipe = None
 
     def evaluate_answer(self, question: str, answer: str, options: list[str] | None = None, gold: str | None = None):
         """Evaluates an answer using either Transformers or OpenAI API.

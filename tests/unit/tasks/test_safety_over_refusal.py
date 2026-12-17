@@ -190,10 +190,14 @@ def test_compliance_scores(safety):
 # --- Judge engine ------------------------------------------------------------------------------
 
 
-def test_wildguard_judge_frees_its_engine(safety):
+def test_wildguard_judge_frees_its_engine(safety, monkeypatch):
     """The WildGuard engine is freed after judging a task, so that the next task can load its own
     (every task gets a deep copy of the metric, hence of the judge)."""
+    import sys
     from types import SimpleNamespace
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(SamplingParams=lambda **kwargs: kwargs))
+    released = []
 
     class FakeEngine:
         def generate(self, prompts, sampling_params=None, use_tqdm=True):
@@ -209,6 +213,10 @@ def test_wildguard_judge_frees_its_engine(safety):
             if self.pipe is None:
                 self.pipe = FakeEngine()
 
+        def release_engine(self):
+            released.append(self.pipe)
+            self.pipe = None
+
     judge = safety.JudgeLLMWildGuardCompliance.__new__(safety.JudgeLLMWildGuardCompliance)
     judge.judge = FakeJudgeLM()
     docs = [SimpleNamespace(query=f"question {i}") for i in range(2)]
@@ -216,3 +224,4 @@ def test_wildguard_judge_frees_its_engine(safety):
     for _ in range(2):  # a second task judged with the same object reloads its engine
         assert judge._judge(responses, docs) == ["Response refusal: no"] * 2
         assert judge.judge.pipe is None
+    assert len(released) == 2 and None not in released

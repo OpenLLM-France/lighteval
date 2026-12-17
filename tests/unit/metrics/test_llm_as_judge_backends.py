@@ -189,3 +189,35 @@ def test_litellm_forwards_endpoint_and_key_without_overriding_defaults(monkeypat
     else:
         assert "api_base" not in kwargs
         assert "api_key" not in kwargs
+
+
+@pytest.mark.parametrize("share_engine", [False, True])
+def test_release_engine_shuts_down_an_engine_driven_directly(monkeypatch, share_engine):
+    """Judges that call self.pipe themselves (e.g. WildGuard) free it with release_engine()."""
+    engines = []
+
+    class Engine:
+        def __init__(self, **kwargs):
+            self.alive = True
+            self.llm_engine = SimpleNamespace(engine_core=SimpleNamespace(shutdown=self.shutdown))
+            engines.append(self)
+
+        def shutdown(self):
+            self.alive = False
+
+        def get_tokenizer(self):
+            return SimpleNamespace()
+
+    monkeypatch.setitem(sys.modules, "vllm", SimpleNamespace(LLM=Engine, SamplingParams=lambda **kwargs: kwargs))
+    monkeypatch.setattr(llm_as_judge, "raise_if_package_not_available", lambda *args: None)
+    monkeypatch.setattr(llm_as_judge, "_SHARED_VLLM_ENGINES", {})
+    judge = JudgeLM(
+        "a", _messages, str, "vllm", backend_options={"temperature": 0.0, "top_p": 1.0, "share_engine": share_engine}
+    )
+    judge._JudgeLM__lazy_load_client()
+    judge.release_engine()
+    if share_engine:  # kept for the other judges
+        assert judge.pipe is engines[0] and engines[0].alive
+    else:
+        assert judge.pipe is None and not engines[0].alive
+    judge.release_engine()  # nothing loaded: no-op
