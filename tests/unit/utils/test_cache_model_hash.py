@@ -40,3 +40,18 @@ def test_option_added_later_keeps_existing_hashes():
     assert cache.get_model_hash(config) == _hash_without(config, "mistral_default_system_prompt")
     changed = VLLMModelConfig(model_name="m", mistral_default_system_prompt=False)
     assert cache.get_model_hash(changed) != cache.get_model_hash(config)
+
+
+def test_absolute_model_path_stays_inside_cache_dir(tmp_path):
+    cache_root = tmp_path / "cache"
+    model_dir = tmp_path / "checkpoints" / "my-model"
+    cache = SampleCache(VLLMModelConfig(model_name=str(model_dir), cache_dir=str(cache_root)))
+    # The cache goes under the cache folder, not inside the checkpoint folder.
+    assert cache.cache_dir.is_relative_to(cache_root)
+    assert not model_dir.exists()
+
+
+def test_relative_model_name_keeps_cache_layout():
+    assert SampleCache._model_cache_subdir("org/model") == SampleCache._model_cache_subdir("org/model")
+    assert str(SampleCache._model_cache_subdir("org/model")) == "org/model"
+    assert ".." not in SampleCache._model_cache_subdir("../../etc/model").parts

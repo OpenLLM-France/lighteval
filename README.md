@@ -237,7 +237,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 - Compatibility with recent vLLM versions (engine-arg filtering with warnings, logprob/prefix-caching fixes)
 - Memory controls (free the model before the judge, litellm logprob RAM fix, KV-cache length limits)
 - Caching fixes: `LIGHTEVAL_DISABLE_CACHE`, address-independent cache keys, unique `doc.id` across splits
-- Honour `HF_HOME`; offline-safe dataset/tokenizer loading; env vars for eager mode and VLM/Mistral loading
+- Honour `HF_HOME`, and keep the sample cache under it for a model given by an absolute path (it was written inside the checkpoint folder); offline-safe dataset/tokenizer loading; env vars for eager mode and VLM/Mistral loading
 - Option to set up a run **without actually running the evaluation** (dry run, e.g. to validate task/model loading)
 - **Robust result saving**: write the results JSON *before* building the details, so results survive even when details serialization fails (e.g. the Arrow 2 GB overflow on `live_code_bench`); such a failure is still surfaced as a non-zero exit. Details too large for a single Arrow chunk are now built in chunks instead of failing
 - vLLM `engine_kwargs={...}` model arg to pass any extra vLLM engine argument, e.g. `engine_kwargs={mamba_ssm_cache_dtype:float32}` for hybrid Mamba models that need a float32 recurrent state, such as OVHaiLLM Olala (bf16 makes long generations degrade into repetition loops)

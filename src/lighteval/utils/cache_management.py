@@ -79,6 +79,18 @@ class SampleCache:
                     - {task_hash}/ dataset dict, where splits are SamplingMethod
     """
 
+    @staticmethod
+    def _model_cache_subdir(model_name: str) -> Path:
+        """Sub-folder of the cache for a model, always inside the cache folder.
+
+        A model given by an absolute path (e.g. a local checkpoint) would otherwise replace
+        the cache folder when joined to it, and the cache would be written inside the
+        checkpoint folder. The anchor and the ".." components are dropped; a relative name
+        such as "org/model" is unchanged, so existing caches stay valid.
+        """
+        parts = [part for part in Path(model_name).parts if part not in (Path(model_name).anchor, "..", ".")]
+        return Path(*parts) if parts else Path("_")
+
     def __init__(self, model_config: ModelConfig):
         """Initialize the sample cache.
 
@@ -89,7 +101,9 @@ class SampleCache:
         self.model_hash = self.get_model_hash(model_config)
 
         self.cache_dir = (
-            Path(os.path.expanduser(self.model_config.cache_dir)) / self.model_config.model_name / self.model_hash
+            Path(os.path.expanduser(self.model_config.cache_dir))
+            / self._model_cache_subdir(self.model_config.model_name)
+            / self.model_hash
         )
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
