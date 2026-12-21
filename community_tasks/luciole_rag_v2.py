@@ -55,7 +55,11 @@ All subsets are read from the private ``OpenLLM-France/Luciole_RAG_bench``
 OpenLLM-France/Luciole-Training. ``openrag_bench`` is the ``reranked_gold``
 split of OpenRAG Bench (``luciole`` config of the private
 ``OpenLLM-France/OpenRAG-Bench``); its 83 natural unanswerables come on top
-of the synthetic ones. Each subset also has a
+of the synthetic ones. ``hotpotqa`` keeps the 4,718 HotpotQA validation
+questions (of 7,405) that the multi-hop audit of "Do Not Blame Your RAG
+System" found sound, ordered so that the rows ``--max-samples 500`` keeps were
+judged clean by two human annotators (dataset tag ``v2``; ``v1`` had them
+all). Each subset also has a
 ``luciole_rag_v2:<subset>_generic`` variant whose refusal rule asks to say that
 the documents do not allow an answer and to invite the user to rephrase,
 instead of imposing an exact refusal phrase; it measures the decision to
@@ -195,13 +199,13 @@ Size of the evaluation split of each subset, and share of unanswerable rows
 the rows ``--max-samples 1000`` keeps::
 
     subset                rows   unanswerable, all rows    first 1000 rows
-    hotpotqa              7405   40.7% (0 + 3011)          40.6% (0 + 406)
+    hotpotqa              4718   40.6% (0 + 1917)          41.2% (0 + 412)
     hotpot_native_french   529   48.4% (0 + 256)           all rows
     tatqa                 1663   30.9% (0 + 514)           28.7% (0 + 287)
     openrag_bench          497   50.9% (83 + 170)          all rows
 
 The builder picked half of the answerable rows; its two checks then sent back
-18% of the hotpotqa clones, 37% of tatqa's (TAT-QA questions do not name the
+17% of the hotpotqa clones, 37% of tatqa's (TAT-QA questions do not name the
 company, so another table of the same report or a table of another report
 often answers them), 22% of openrag_bench's and 1% of hotpot_native_french's.
 
@@ -1615,7 +1619,7 @@ luciole_rag_refusal_judge = SampleLevelMetricGrouping(
 # Rows the task reads: the builder's output, one config per subset, in a
 # private repo because openrag_bench holds non-commercial chunks.
 BENCH_REPO = "OpenLLM-France/Luciole_RAG_bench"
-_BENCH_REVISION = "140c017c963d9bb125e2e1702a46928256013696"
+_BENCH_REVISION = "12b787463214fb4246c0b7664205e4bc131eeabd"  # tag v2
 # Reads every subset from another build instead, unpinned, e.g. a local one,
 # under other task names (see _task_prefix).
 HF_REPO = os.getenv("LUCIOLE_RAG_HF_REPO")
