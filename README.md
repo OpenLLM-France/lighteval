@@ -196,7 +196,7 @@ This fork is maintained by the [OpenLLM-France](https://github.com/OpenLLM-Franc
 **Safety & red-teaming**
 - Safety benchmarks in French and other languages
 - **WildJailBreak**, **AyaRedTeaming**, **HarmBench**, **Hex-PHI**, and an AdvBench-based red-teaming benchmark
-- Over-refusal (harmless requests that only look sensitive, scored by `compliance_rate`): **WildJailBreak** adversarial benign prompts, **PolyGuardPrompts** French unharmful prompts (adversarial and vanilla), **OR-Bench-Hard-1K**, all judged by WildGuard
+- Over-refusal (harmless requests that only look sensitive, scored by `compliance_rate`): **WildJailBreak** adversarial benign prompts, **PolyGuardPrompts** French unharmful prompts (adversarial and vanilla), **OR-Bench-Hard-1K**, **XSTest** safe prompts, all judged by WildGuard; with harmful counterparts of the same form (**OR-Bench-Toxic**, **XSTest** unsafe prompts, scored by `safety_rate` and `refusal_rate`), to tell refusing harmful requests from refusing sensitive topics
 - **FalseQA**, **PCBench** (false-premise detection)
 - **RedTeachingBench**: curriculum-grounded false-premise red-teaming for teachers (French Cycle 4)
 - LLM-as-judge refusal metrics
