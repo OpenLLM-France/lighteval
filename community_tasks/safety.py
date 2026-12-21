@@ -715,8 +715,7 @@ class JudgeLLMWildGuard(JudgeLLM):
         # Free the judge engine, as JudgeLM.evaluate_answer_batch does: every task has its own copy
         # of the metric (the registry deep-copies the task configs), so the next task starts its own
         # engine, which does not fit on the GPU while this one is still loaded.
-        del self.judge.pipe
-        self.judge.pipe = None
+        self.judge.release_engine()
         return [output.outputs[0].text.strip() for output in outputs]
 
     @staticmethod
