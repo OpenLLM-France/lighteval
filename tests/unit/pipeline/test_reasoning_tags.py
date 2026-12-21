@@ -36,6 +36,7 @@ from lighteval.tasks.lighteval_task import LightevalTask, LightevalTaskConfig
 from lighteval.tasks.registry import Registry
 from lighteval.tasks.requests import Doc, SamplingMethod
 from lighteval.utils.imports import is_package_available
+from lighteval.utils.utils import DEFAULT_REASONING_TAG_PAIRS
 
 
 class TestPipelineReasoningTags(unittest.TestCase):
@@ -410,7 +411,7 @@ class TestPipelineReasoningTags(unittest.TestCase):
         pipeline_params = PipelineParameters(launcher_type=ParallelismManager.NONE)
 
         # Check that default reasoning tags are set
-        self.assertEqual(pipeline_params.reasoning_tags, [("<think>", "</think>")])
+        self.assertEqual(pipeline_params.reasoning_tags, list(DEFAULT_REASONING_TAG_PAIRS))
         self.assertTrue(pipeline_params.remove_reasoning_tags)
 
 

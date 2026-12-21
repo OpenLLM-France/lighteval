@@ -394,8 +394,21 @@ class Registry:
             if spec is None:
                 raise ValueError(f"Cannot find module {module_name} at {custom_tasks}")
 
+            # Register the module in sys.modules (unless the name is taken by another module) so that
+            # its functions can be pickled by reference, e.g. a corpus-level aggregation sent to the
+            # worker processes of the bootstrap stderr. Reuse it when this file was already loaded.
+            existing = sys.modules.get(module_name)
+            if existing is not None and getattr(existing, "__file__", None) == spec.origin:
+                return existing
             module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+            if existing is None:
+                sys.modules[module_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                if sys.modules.get(module_name) is module:
+                    del sys.modules[module_name]
+                raise
             return module
         if isinstance(custom_tasks, (str, Path)):
             return importlib.import_module(str(custom_tasks))

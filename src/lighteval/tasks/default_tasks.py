@@ -29,6 +29,7 @@ from lighteval.metrics.normalizations import (
     math_normalizer,
 )
 from lighteval.tasks.lighteval_task import LightevalTaskConfig
+from lighteval.tasks.requests import Doc
 from lighteval.tasks.templates.qa import get_qa_prompt_function
 from lighteval.utils.language import Language
 
@@ -451,9 +452,27 @@ aime25 = LightevalTaskConfig(
     evaluation_splits=["train"],
     few_shots_split=None,
     few_shots_select=None,
-    generation_size=10000,
+    generation_size=16000,
     metrics=[Metrics.pass_at_k_math(sample_params={"k": 1, "n": 1})],
-    version=2,
+    version=3,
+)
+# Same data as aime25, scored as pass@1 averaged over n=5 samples. Sampling (temperature
+# > 0) is required for n > 1 but is left at the model default here: set it at run time via
+# the model's generation_parameters (e.g. in auto_eval.py), so this task keeps default
+# generation parameters.
+aime25_5 = LightevalTaskConfig(
+    name="aime25-5",
+    suite=["lighteval"],
+    prompt_function=prompt.aime_prompt_fn,
+    hf_repo="yentinglin/aime_2025",
+    hf_subset="default",
+    hf_avail_splits=["train"],
+    evaluation_splits=["train"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=16000,
+    metrics=[Metrics.pass_at_k_math(sample_params={"k": 1, "n": 5})],
+    version=0,
 )
 aime25_gpassk = LightevalTaskConfig(
     name="aime25_gpassk",
@@ -8564,7 +8583,7 @@ gsm_plus = LightevalTaskConfig(
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
-    generation_size=None,
+    generation_size=16384,
     metrics=[Metrics.expr_gold_metric],
     stop_sequence=None,
     version=0,
@@ -8579,7 +8598,7 @@ gsm8k_leaderboard = LightevalTaskConfig(
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select="random_sampling_from_train",
-    generation_size=256,
+    generation_size=2048,
     metrics=[
         Metrics.exact_match(sample_params={"normalize_gold": gsm8k_normalizer, "normalize_pred": gsm8k_normalizer})
     ],
@@ -8596,7 +8615,7 @@ gsm8k_lighteval = LightevalTaskConfig(
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select="random_sampling_from_train",
-    generation_size=256,
+    generation_size=2048,
     metrics=[
         Metrics.expr_gold_metric,
     ],
@@ -11027,14 +11046,21 @@ mgsm_en_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_en,
     hf_repo="juletxara/mgsm",
     hf_subset="en",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "Question="],
     version=0,
@@ -11045,14 +11071,21 @@ mgsm_es_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_es,
     hf_repo="juletxara/mgsm",
     hf_subset="es",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "Pregunta="],
     version=0,
@@ -11063,14 +11096,21 @@ mgsm_fr_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_fr,
     hf_repo="juletxara/mgsm",
     hf_subset="fr",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "Question="],
     version=0,
@@ -11081,14 +11121,21 @@ mgsm_de_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_de,
     hf_repo="juletxara/mgsm",
     hf_subset="de",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "Frage="],
     version=0,
@@ -11099,14 +11146,21 @@ mgsm_ru_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_ru,
     hf_repo="juletxara/mgsm",
     hf_subset="ru",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "\u0417\u0430\u0434\u0430\u0447\u0430="],
     version=0,
@@ -11117,14 +11171,21 @@ mgsm_zh_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_zh,
     hf_repo="juletxara/mgsm",
     hf_subset="zh",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "\u95ee\u9898="],
     version=0,
@@ -11135,14 +11196,21 @@ mgsm_ja_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_ja,
     hf_repo="juletxara/mgsm",
     hf_subset="ja",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "\u554f\u984c="],
     version=0,
@@ -11153,14 +11221,21 @@ mgsm_th_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_th,
     hf_repo="juletxara/mgsm",
     hf_subset="th",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "\u0e42\u0e08\u0e17\u0e22\u0e4c="],
     version=0,
@@ -11171,14 +11246,21 @@ mgsm_sw_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_sw,
     hf_repo="juletxara/mgsm",
     hf_subset="sw",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "Swali="],
     version=0,
@@ -11189,14 +11271,21 @@ mgsm_bn_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_bn,
     hf_repo="juletxara/mgsm",
     hf_subset="bn",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "\u09aa\u09cd\u09b0\u09b6\u09cd\u09a8="],
     version=0,
@@ -11207,14 +11296,292 @@ mgsm_te_lighteval = LightevalTaskConfig(
     prompt_function=prompt.mgsm_te,
     hf_repo="juletxara/mgsm",
     hf_subset="te",
+    hf_revision="2e3d3e94b252b3a5829ed998a4f6229e15adb1a7",
     hf_avail_splits=["train", "test"],
     evaluation_splits=["test"],
     few_shots_split=None,
     few_shots_select=None,
     generation_size=None,
     metrics=[
-        Metrics.exact_match,
-        Metrics.exact_match(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "\u0c2a\u0c4d\u0c30\u0c36\u0c4d\u0c28="],
+    version=0,
+)
+mgsm_rev2_en_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:en",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_en,
+    hf_repo="OpenLLM-France/mgsm-rev2-with-train",
+    hf_subset="en",
+    hf_avail_splits=["train", "test"],
+    evaluation_splits=["test"],
+    few_shots_split="train",
+    few_shots_select="sequential",
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "Question="],
+    version=0,
+)
+mgsm_rev2_es_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:es",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_es,
+    hf_repo="OpenLLM-France/mgsm-rev2-with-train",
+    hf_subset="es",
+    hf_avail_splits=["train", "test"],
+    evaluation_splits=["test"],
+    few_shots_split="train",
+    few_shots_select="sequential",
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "Pregunta="],
+    version=0,
+)
+mgsm_rev2_fr_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:fr",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_fr,
+    hf_repo="OpenLLM-France/mgsm-rev2-with-train",
+    hf_subset="fr",
+    hf_avail_splits=["train", "test"],
+    evaluation_splits=["test"],
+    few_shots_split="train",
+    few_shots_select="sequential",
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "Question="],
+    version=0,
+)
+mgsm_rev2_de_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:de",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_de,
+    hf_repo="OpenLLM-France/mgsm-rev2-with-train",
+    hf_subset="de",
+    hf_avail_splits=["train", "test"],
+    evaluation_splits=["test"],
+    few_shots_split="train",
+    few_shots_select="sequential",
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "Frage="],
+    version=0,
+)
+mgsm_rev2_ru_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:ru",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_ru,
+    hf_repo="lightonai/mgsm-rev2",
+    hf_subset="ru",
+    hf_revision="1463c6dc7991a8751b8e28e76f6c561b9201eb55",
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "\u0417\u0430\u0434\u0430\u0447\u0430="],
+    version=0,
+)
+mgsm_rev2_zh_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:zh",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_zh,
+    hf_repo="lightonai/mgsm-rev2",
+    hf_subset="zh",
+    hf_revision="1463c6dc7991a8751b8e28e76f6c561b9201eb55",
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "\u95ee\u9898="],
+    version=0,
+)
+mgsm_rev2_ja_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:ja",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_ja,
+    hf_repo="lightonai/mgsm-rev2",
+    hf_subset="ja",
+    hf_revision="1463c6dc7991a8751b8e28e76f6c561b9201eb55",
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "\u554f\u984c="],
+    version=0,
+)
+mgsm_rev2_th_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:th",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_th,
+    hf_repo="lightonai/mgsm-rev2",
+    hf_subset="th",
+    hf_revision="1463c6dc7991a8751b8e28e76f6c561b9201eb55",
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "\u0e42\u0e08\u0e17\u0e22\u0e4c="],
+    version=0,
+)
+mgsm_rev2_sw_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:sw",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_sw,
+    hf_repo="lightonai/mgsm-rev2",
+    hf_subset="sw",
+    hf_revision="1463c6dc7991a8751b8e28e76f6c561b9201eb55",
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "Swali="],
+    version=0,
+)
+mgsm_rev2_bn_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:bn",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_bn,
+    hf_repo="lightonai/mgsm-rev2",
+    hf_subset="bn",
+    hf_revision="1463c6dc7991a8751b8e28e76f6c561b9201eb55",
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
+    ],
+    stop_sequence=["\n", "=", "\u09aa\u09cd\u09b0\u09b6\u09cd\u09a8="],
+    version=0,
+)
+mgsm_rev2_te_lighteval = LightevalTaskConfig(
+    name="mgsm-rev2:te",
+    suite=["lighteval"],
+    prompt_function=prompt.mgsm_te,
+    hf_repo="lightonai/mgsm-rev2",
+    hf_subset="te",
+    hf_revision="1463c6dc7991a8751b8e28e76f6c561b9201eb55",
+    hf_avail_splits=["test"],
+    evaluation_splits=["test"],
+    few_shots_split=None,
+    few_shots_select=None,
+    generation_size=None,
+    metrics=[
+        Metrics.exact_match(
+            sample_params={
+                "type_exact_match": "suffix",
+                "normalize_gold": helm_normalizer,
+                "normalize_pred": helm_normalizer,
+            }
+        ),
+        Metrics.expr_gold_metric(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ],
     stop_sequence=["\n", "=", "\u0c2a\u0c4d\u0c30\u0c36\u0c4d\u0c28="],
     version=0,
@@ -14456,6 +14823,24 @@ mmlu_world_religions_helm = LightevalTaskConfig(
     stop_sequence=["\n"],
     version=0,
 )
+# MMLU-Pro: A more robust and challenging version of MMLU with 10 choices instead of 4.
+# Contains 12K complex questions across various disciplines.
+# Paper: https://arxiv.org/abs/2406.01574
+mmlu_pro = LightevalTaskConfig(
+    name="mmlu_pro",
+    suite=["lighteval"],
+    prompt_function=prompt.mmlu_pro,
+    hf_repo="TIGER-Lab/MMLU-Pro",
+    hf_subset="default",
+    hf_revision="3373e0b32277875b8db2aa555a333b78a08477ea",
+    evaluation_splits=["test"],
+    few_shots_split="validation",
+    few_shots_select=None,
+    generation_size=4096,
+    metrics=[Metrics.gpqa_instruct_metric],
+    stop_sequence=None,
+    version=1,
+)
 mnist_ascii_bigbench = LightevalTaskConfig(
     name="mnist_ascii",
     suite=["bigbench", "bigbench_json"],
@@ -15189,7 +15574,7 @@ piqa_lighteval = LightevalTaskConfig(
     name="piqa",
     suite=["lighteval"],
     prompt_function=prompt.piqa_harness,
-    hf_repo="ybisk/piqa",
+    hf_repo="lighteval/piqa",
     hf_subset="plain_text",
     hf_avail_splits=["train", "test", "validation"],
     evaluation_splits=["validation"],
@@ -16153,6 +16538,7 @@ siqa_helm = LightevalTaskConfig(
     prompt_function=prompt.siqa,
     hf_repo="allenai/social_i_qa",
     hf_subset="default",
+    hf_revision="537a2ec8ec565adc0b70b70752893e59e024df26",
     hf_avail_splits=["train", "validation"],
     evaluation_splits=["validation"],
     few_shots_split=None,
@@ -16233,20 +16619,35 @@ sports_understanding_bigbench = LightevalTaskConfig(
     stop_sequence=["\n"],
     version=0,
 )
+SQUAD_V2_UNANSWERABLE = "unanswerable"
+
+
+def squad_v2_prompt(line, task_name: str | None = None):
+    answers = list({ans for ans in line["answers"]["text"] if len(ans) > 0})
+    is_unanswerable = len(answers) == 0
+    choices = [f" {SQUAD_V2_UNANSWERABLE}"] if is_unanswerable else [f" {ans}" for ans in answers]
+
+    return Doc(
+        task_name=task_name,
+        query=(
+            f"Context: {line['context']}\n"
+            f"Question: {line['question']}\n"
+            f'Answer with a span from the context, or "{SQUAD_V2_UNANSWERABLE}" '
+            "if the question cannot be answered.\n"
+            "Answer:"
+        ),
+        choices=choices,
+        gold_index=list(range(len(choices))),
+        specific={"text": line["context"]},
+    )
+
+
 squad_v2 = LightevalTaskConfig(
     name="squad_v2",
-    prompt_function=get_qa_prompt_function(
-        Language.ENGLISH,
-        lambda line: {
-            "question": line["question"],
-            "context": line["context"],
-            "choices": [ans for ans in line["answers"]["text"] if len(ans) > 0],
-        },
-    ),
+    prompt_function=squad_v2_prompt,
     suite=("lighteval",),
     hf_repo="rajpurkar/squad_v2",
     hf_subset="squad_v2",
-    hf_filter=lambda line: any(ans for ans in line["answers"]["text"] if len(ans) > 0),
     evaluation_splits=("validation",),
     few_shots_split="train",
     stop_sequence=["\n", "Question:", "question:"],
@@ -16261,6 +16662,7 @@ squad_v2 = LightevalTaskConfig(
         ),
         Metrics.f1_score(sample_params={"normalize_gold": helm_normalizer, "normalize_pred": helm_normalizer}),
     ),
+    version=2,
 )
 storycloze_2016_lighteval = LightevalTaskConfig(
     name="storycloze:2016",
